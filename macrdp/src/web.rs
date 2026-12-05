@@ -315,7 +315,7 @@ async fn handle(stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, 
         // this Mac (unless its own desktop is switched off, settings.rs), then hyperMAC's VMs
         let host = st.tokens.parent().is_none_or(crate::settings::host_desktop);
         let mut all = if host { vec![vm] } else { Vec::new() };
-        all.extend(crate::vms::guests(st.rdp_port));
+        all.extend(crate::ext::get().map(|e| e.guests(st.rdp_port)).unwrap_or_default());
         plain(200, serde_json::Value::Array(all))
     } else if path == format!("/v1/vms/{}", st.uuid) {
         plain(200, vm)

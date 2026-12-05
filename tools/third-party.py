@@ -24,12 +24,14 @@ check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
 PRODUCT = "macrdp"
+OURS = {"macrdp"}
 
 
 def write(lockdir, name):
     """0 = clean and written, 1 = findings, 2 = could not check"""
     try:
-        deps = sorted(check.rust_product(lockdir, True), key=lambda d: d.name.lower())
+        # (macrdp is this repository's own crate, macrdp/: not third-party)
+        deps = sorted((d for d in check.rust_product(lockdir, True) if d.name not in OURS), key=lambda d: d.name.lower())
     except Exception as e:  # noqa
         print(f"CANNOT CHECK: {e}")
         return 2

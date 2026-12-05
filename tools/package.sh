@@ -74,7 +74,7 @@ cp "$BIN" "$APP/Contents/MacOS/hypermac"
 cp assets/hypermac.icns "$APP/Contents/Resources/hypermac.icns"
 python3 tools/third-party-vm.py > "$STAGE/THIRD_PARTY-vm.txt"
 for n in THIRD_PARTY.md LICENSE-IronRDP-MIT THIRD_PARTY-crates.txt "$STAGE/THIRD_PARTY-vm.txt"; do cp "$n" "$APP/Contents/Resources/"; done
-# Programs beside the main one (src/ui/vmui.rs `runner`, vm/src/bhyve.rs `find`), the firmware
+# Programs beside the main one (src/vmui.rs `runner`, vm/src/bhyve.rs `find`), the firmware
 # in Resources: it is data, and codesign wants only code in Contents/MacOS.
 cp "$VMBIN" "$APP/Contents/MacOS/hypermac-vm"
 cp "$BHYVE" "$APP/Contents/MacOS/bhyve"
@@ -107,7 +107,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VER</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string></array>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string><string>ja</string></array>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>

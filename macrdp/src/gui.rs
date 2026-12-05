@@ -39,17 +39,55 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const AnyObject) -> u8;
 }
 
-/// Chinese when the first preferred language is Chinese, English otherwise.
-pub fn zh() -> bool {
-    static ZH: OnceLock<bool> = OnceLock::new();
-    *ZH.get_or_init(|| match std::env::var("MACRDP_UI_LANG") {
-        Ok(l) => l.starts_with("zh"), // for looking at the window in the other language
-        Err(_) => NSLocale::preferredLanguages().firstObject().is_some_and(|l| l.to_string().starts_with("zh")),
+/// The window's language: the first of the person's preferred languages that hyperMAC has
+/// (Chinese, English, Japanese), English when none is. MACRDP_UI_LANG=zh|en|ja overrides it,
+/// for looking at the window in another language. vm/src/main.rs `lang` is the same rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Zh,
+    En,
+    Ja,
+}
+
+pub fn lang_of(code: &str) -> Option<Lang> {
+    let c = code.to_ascii_lowercase();
+    if c.starts_with("zh") {
+        Some(Lang::Zh)
+    } else if c.starts_with("ja") {
+        Some(Lang::Ja)
+    } else if c.starts_with("en") {
+        Some(Lang::En)
+    } else {
+        None
+    }
+}
+
+pub fn lang() -> Lang {
+    static LANG: OnceLock<Lang> = OnceLock::new();
+    *LANG.get_or_init(|| {
+        if let Some(l) = std::env::var("MACRDP_UI_LANG").ok().as_deref().and_then(lang_of) {
+            return l;
+        }
+        first_known(NSLocale::preferredLanguages().iter().map(|l| l.to_string()))
     })
 }
 
-pub fn t(zh_text: &'static str, en: &'static str) -> &'static str {
-    if zh() { zh_text } else { en }
+fn first_known(preferred: impl IntoIterator<Item = String>) -> Lang {
+    preferred.into_iter().find_map(|l| lang_of(&l)).unwrap_or(Lang::En)
+}
+
+/// One text in the window's language.
+pub fn t(zh_text: &'static str, en: &'static str, ja: &'static str) -> &'static str {
+    pick(zh_text, en, ja)
+}
+
+/// `t` for texts that are made (format!): all three are made, the one in the window's language kept.
+pub fn pick<T>(zh_text: T, en: T, ja: T) -> T {
+    match lang() {
+        Lang::Zh => zh_text,
+        Lang::En => en,
+        Lang::Ja => ja,
+    }
 }
 
 pub fn ns(s: &str) -> Retained<NSString> {
@@ -151,10 +189,16 @@ pub fn password_dialog(mtm: MainThreadMarker, state: &Path) -> anyhow::Result<bo
         NSSecureTextField::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 24.0)),
     );
-    field.setPlaceholderString(Some(&ns(t("这台 Mac 的登录密码", "This Mac's login password"))));
+    field.setPlaceholderString(Some(&ns(t("这台 Mac 的登录密码", "This Mac's login password", "このMacのログインパスワード"))));
     let mut note = String::new();
     loop {
-        let text = if zh() {
+        let text = if lang() == Lang::Ja {
+            format!(
+                "hyperMAC へのリモート接続には、このMac自身のアカウントを使います：\n\nユーザ名：{user}\nパスワード：このMacにログインするときのパスワード\n\n\
+                 ログインパスワードを一度入力してください。システムが確認します。hyperMAC はパスワード自体を保存せず、mstsc のログインに必要なハッシュだけを\
+                 （あなただけが読めるファイルに）保存します。Macのパスワードを変更したら、新しいパスワードで kRDPclient から一度ログインすれば（または hyperMAC を開いてもう一度入力すれば）、mstsc も追従します。{note}"
+            )
+        } else if lang() == Lang::Zh {
             format!(
                 "远程连 hyperMAC 用的就是这台 Mac 的账号：\n\n用户名：{user}\n密码：你登录这台 Mac 的密码\n\n\
                  请输入一次登录密码，由系统核对。hyperMAC 不保存密码本身；只存 mstsc 登录要用的一个哈希\
@@ -168,8 +212,8 @@ pub fn password_dialog(mtm: MainThreadMarker, state: &Path) -> anyhow::Result<bo
                  with the new one from kRDPclient (or open hyperMAC and type it here) and mstsc follows.{note}"
             )
         };
-        let title = if first { t("hyperMAC：用这台 Mac 的账号", "hyperMAC: use this Mac's account") } else { t("重新输入 Mac 登录密码", "Type the Mac's login password again") };
-        let r = alert(mtm, title, &text, &[t("继续", "Continue"), t("取消", "Cancel")], Some(&field), false);
+        let title = if first { t("hyperMAC：用这台 Mac 的账号", "hyperMAC: use this Mac's account", "hyperMAC：このMacのアカウントを使用") } else { t("重新输入 Mac 登录密码", "Type the Mac's login password again", "Macのログインパスワードをもう一度入力") };
+        let r = alert(mtm, title, &text, &[t("继续", "Continue", "続ける"), t("取消", "Cancel", "キャンセル")], Some(&field), false);
         if r == 1 {
             return Ok(false);
         }
@@ -178,12 +222,13 @@ pub fn password_dialog(mtm: MainThreadMarker, state: &Path) -> anyhow::Result<bo
             t(
                 "\n\n⚠️ 请输入密码。如果这台 Mac 没设登录密码，先在「系统设置 → 用户与群组」里设一个：远程登录不能没有密码。",
                 "\n\n⚠️ Type the password. If this Mac has no login password, set one in System Settings → Users & Groups first: remote login needs one.",
+                "\n\n⚠️ パスワードを入力してください。このMacにログインパスワードがない場合は、先に「システム設定 → ユーザとグループ」で設定してください：リモートログインにはパスワードが必要です。",
             )
             .into()
         } else if crate::account::set_system(state, &user, &pw).is_ok() {
             return Ok(true);
         } else {
-            t("\n\n⚠️ 密码不对，请再试一次。", "\n\n⚠️ That is not the password, try again.").into()
+            t("\n\n⚠️ 密码不对，请再试一次。", "\n\n⚠️ That is not the password, try again.", "\n\n⚠️ パスワードが違います。もう一度お試しください。").into()
         };
         field.setStringValue(&ns(""));
     }
@@ -236,12 +281,13 @@ pub fn ask(mtm: MainThreadMarker, title: &str, text: &str, buttons: &[&str]) -> 
 pub fn confirm_uninstall(mtm: MainThreadMarker) -> bool {
     alert(
         mtm,
-        t("停止 hyperMAC 并取消自动运行？", "Stop hyperMAC and no longer run it at login?"),
+        t("停止 hyperMAC 并取消自动运行？", "Stop hyperMAC and no longer run it at login?", "hyperMACを停止して、ログイン時の自動起動をやめますか？"),
         t(
             "服务会停下，登录时也不再启动；正在连着的会话会断开。设置（账号哈希、证书、token）留在 ~/Library/Application Support/hyperMAC，要彻底删就删掉那个文件夹和 hyperMAC.app。\n\n远程登录（SSH）是系统设置，不会被关掉。",
             "The service stops and no longer starts at login; a session in progress is disconnected. The settings (account hash, certificate, tokens) stay in ~/Library/Application Support/hyperMAC: delete that folder and hyperMAC.app to remove everything.\n\nRemote Login (SSH) is a system setting and stays as it is.",
+            "サービスが停止し、ログイン時にも起動しなくなります。接続中のセッションは切断されます。設定（アカウントのハッシュ、証明書、トークン）は ~/Library/Application Support/hyperMAC に残ります。すべて削除するには、そのフォルダと hyperMAC.app を削除してください。\n\nリモートログイン（SSH）はシステムの設定なので、そのままです。",
         ),
-        &[t("取消", "Cancel"), t("停止", "Stop")],
+        &[t("取消", "Cancel", "キャンセル"), t("停止", "Stop", "停止")],
         None,
         true,
     ) == 1
@@ -258,7 +304,7 @@ pub fn ssh_on() -> bool {
 pub fn ssh_dialog(mtm: MainThreadMarker, first: bool) {
     let r = alert(
         mtm,
-        t("是否打开远程登录（SSH）？", "Turn on Remote Login (SSH)?"),
+        t("是否打开远程登录（SSH）？", "Turn on Remote Login (SSH)?", "リモートログイン（SSH）をオンにしますか？"),
         t(
             "打开后，可以在 kRDPclient 里直接开这台 Mac 的终端（树里这台 Mac 下面的「SSH」）。\n\n\
              • SSH 用的是这台 Mac 的系统账号和密码（或密钥），不是刚才设的 hyperMAC 密码。\n\
@@ -268,8 +314,12 @@ pub fn ssh_dialog(mtm: MainThreadMarker, first: bool) {
              • SSH logs in with this Mac's own account and password (or a key), not the hyperMAC password you just set.\n\
              • Anyone who can reach this Mac's port 22 on the network can then try to log in.\n\n\
              \"Turn On\" takes you to System Settings → General → Sharing; switch on Remote Login there (the system asks for an administrator). If you do not need it, choose \"Not Now\"; hyperMAC can turn it on later.",
+            "オンにすると、kRDPclient からこのMacのターミナルを直接開けます（ツリーでこのMacの下にある「SSH」）。\n\n\
+             • SSH はこのMac自身のアカウントとパスワード（または鍵）でログインします。さきほど設定した hyperMAC のパスワードではありません。\n\
+             • オンにすると、ネットワーク上でこのMacの22番ポートに届く人は誰でもログインを試せます。\n\n\
+             「オンにする」を選ぶと「システム設定 → 一般 → 共有」が開くので、そこで「リモートログイン」をオンにしてください（管理者のパスワードを求められます）。不要なら「今はしない」を選んでください。あとから hyperMAC でオンにできます。",
         ),
-        &[if first { t("不打开", "Not Now") } else { t("取消", "Cancel") }, t("打开…", "Turn On…")],
+        &[if first { t("不打开", "Not Now", "今はしない") } else { t("取消", "Cancel", "キャンセル") }, t("打开…", "Turn On…", "オンにする…")],
         None,
         false,
     );
@@ -279,19 +329,20 @@ pub fn ssh_dialog(mtm: MainThreadMarker, first: bool) {
     open(SETTINGS_SHARING);
     alert(
         mtm,
-        t("在「共享」里打开「远程登录」", "Switch on Remote Login in Sharing"),
+        t("在「共享」里打开「远程登录」", "Switch on Remote Login in Sharing", "「共有」で「リモートログイン」をオンにしてください"),
         t(
             "在刚打开的「系统设置 → 通用 → 共享」里打开「远程登录」，弄好后点「好」。",
             "In System Settings → General → Sharing, which just opened, switch on Remote Login, then click OK.",
+            "開いた「システム設定 → 一般 → 共有」で「リモートログイン」をオンにしてから、「OK」をクリックしてください。",
         ),
-        &[t("好", "OK")],
+        &[t("好", "OK", "OK")],
         None,
         false,
     );
 }
 
 pub fn error(mtm: MainThreadMarker, title: &str, text: &str) {
-    alert(mtm, title, text, &[t("好", "OK")], None, true);
+    alert(mtm, title, text, &[t("好", "OK", "OK")], None, true);
 }
 
 /// What the service wrote at its start (main.rs `serve`): its pid and the executable's
@@ -347,16 +398,16 @@ fn upgrade(mtm: MainThreadMarker, state: &Path, exe: &Path) {
             .and_then(|s| s.split("</string>").next())
             .unwrap_or("?")
             .to_string();
-        let text = if zh() {
-            format!("现在的 hyperMAC 服务跑的是：\n{other}\n\n换成这个 app（{}）吗？正在通过 hyperMAC 连着的会话会断开，几秒后可以重连。", exe.display())
-        } else {
-            format!("The hyperMAC service now runs:\n{other}\n\nSwitch it to this app ({})? A session in progress over hyperMAC is disconnected; reconnect after a few seconds.", exe.display())
-        };
+        let text = pick(
+            format!("现在的 hyperMAC 服务跑的是：\n{other}\n\n换成这个 app（{}）吗？正在通过 hyperMAC 连着的会话会断开，几秒后可以重连。", exe.display()),
+            format!("The hyperMAC service now runs:\n{other}\n\nSwitch it to this app ({})? A session in progress over hyperMAC is disconnected; reconnect after a few seconds.", exe.display()),
+            format!("現在の hyperMAC サービスが実行しているのは：\n{other}\n\nこのアプリ（{}）に切り替えますか？hyperMAC 経由で接続中のセッションは切断されます。数秒後に接続し直せます。", exe.display()),
+        );
         let r = alert(
             mtm,
-            t("换成这个 hyperMAC？", "Switch the service to this hyperMAC?"),
+            t("换成这个 hyperMAC？", "Switch the service to this hyperMAC?", "サービスをこの hyperMAC に切り替えますか？"),
             &text,
-            &[t("先不换", "Not Now"), t("换", "Switch")],
+            &[t("先不换", "Not Now", "今はしない"), t("换", "Switch", "切り替える")],
             None,
             true,
         );
@@ -364,7 +415,7 @@ fn upgrade(mtm: MainThreadMarker, state: &Path, exe: &Path) {
             return;
         }
         if let Err(e) = crate::install(state) {
-            error(mtm, t("没能更新自启", "Could not update the login item"), &format!("{e:#}"));
+            error(mtm, t("没能更新自启", "Could not update the login item", "ログイン項目を更新できませんでした"), &format!("{e:#}"));
         }
         return;
     }
@@ -445,18 +496,18 @@ pub fn pair_dialog(mtm: MainThreadMarker, vm: &str) -> Option<(String, String)> 
         l.setFrame(NSRect::new(NSPoint::new(0.0, y + 2.0), NSSize::new(100.0, 20.0)));
         view.addSubview(&l);
     };
-    label(34.0, t("用户名", "User name"));
-    label(2.0, t("密码", "Password"));
+    label(34.0, t("用户名", "User name", "ユーザ名"));
+    label(2.0, t("密码", "Password", "パスワード"));
     let user = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::new(NSPoint::new(110.0, 34.0), NSSize::new(180.0, 24.0)));
     let pass = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), NSRect::new(NSPoint::new(110.0, 2.0), NSSize::new(180.0, 24.0)));
     view.addSubview(&user);
     view.addSubview(&pass);
-    let text = if zh() {
-        format!("先在虚拟机 {vm} 里装好 hyperMAC 并完成它的首次设置。这里输一次虚拟机里那个 Mac 账号的用户名和密码：只用来向它换一个 token，密码不保存。之后 kRDPclient 在这台 Mac 的列表里双击 {vm} 就直接进它的桌面。")
-    } else {
-        format!("Install hyperMAC inside the virtual machine {vm} first and finish its first-run setup. Type the user name and password of the Mac account in the virtual machine once: they are traded for a token there, the password is not kept. After that kRDPclient opens {vm}'s desktop from this Mac's list.")
-    };
-    let r = alert(mtm, t("连接虚拟机里的 hyperMAC", "Connect to the hyperMAC inside"), &text, &[t("配对", "Pair"), t("取消", "Cancel")], Some(&view), false);
+    let text = pick(
+        format!("先在虚拟机 {vm} 里装好 hyperMAC 并完成它的首次设置。这里输一次虚拟机里那个 Mac 账号的用户名和密码：只用来向它换一个 token，密码不保存。之后 kRDPclient 在这台 Mac 的列表里双击 {vm} 就直接进它的桌面。"),
+        format!("Install hyperMAC inside the virtual machine {vm} first and finish its first-run setup. Type the user name and password of the Mac account in the virtual machine once: they are traded for a token there, the password is not kept. After that kRDPclient opens {vm}'s desktop from this Mac's list."),
+        format!("先に仮想マシン {vm} の中に hyperMAC をインストールして、初回設定を済ませてください。ここで仮想マシン内のMacアカウントのユーザ名とパスワードを一度入力します：トークンと引き換えるためだけに使い、パスワードは保存しません。そのあと kRDPclient で、このMacの一覧の {vm} をダブルクリックすると直接そのデスクトップに入れます。"),
+    );
+    let r = alert(mtm, t("连接虚拟机里的 hyperMAC", "Connect to the hyperMAC inside", "仮想マシン内の hyperMAC に接続"), &text, &[t("配对", "Pair", "ペアリング"), t("取消", "Cancel", "キャンセル")], Some(&view), false);
     let (u, p) = (user.stringValue().to_string().trim().to_string(), pass.stringValue().to_string());
     (r == 0 && !u.is_empty() && !p.is_empty()).then_some((u, p))
 }
@@ -466,23 +517,26 @@ pub fn ports_dialog(mtm: MainThreadMarker, rdp: u16, web: u16) -> Option<(u16, u
     let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 60.0)));
     let field = |y: f64, name: &str, value: u16| {
         let l = NSTextField::labelWithString(&ns(name), mtm);
-        l.setFrame(NSRect::new(NSPoint::new(0.0, y + 2.0), NSSize::new(190.0, 20.0)));
-        let f = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::new(NSPoint::new(200.0, y), NSSize::new(90.0, 24.0)));
+        // the alert's width is fixed: the small font keeps the longer names whole (all were cut at 13 pt)
+        l.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(11.0)));
+        l.setFrame(NSRect::new(NSPoint::new(0.0, y + 3.0), NSSize::new(222.0, 18.0)));
+        let f = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::new(NSPoint::new(226.0, y), NSSize::new(64.0, 24.0)));
         f.setStringValue(&ns(&value.to_string()));
         view.addSubview(&l);
         view.addSubview(&f);
         f
     };
-    let rdp_f = field(34.0, t("RDP（mstsc、kRDPclient 的画面）", "RDP (mstsc, kRDPclient's picture)"), rdp);
-    let web_f = field(2.0, t("kRDPclient 添加主机（HTTPS）", "kRDPclient's Add host (HTTPS)"), web);
+    let rdp_f = field(34.0, t("RDP（mstsc、kRDPclient 的画面）", "RDP (mstsc, kRDPclient's picture)", "RDP（mstsc、kRDPclient の画面）"), rdp);
+    let web_f = field(2.0, t("kRDPclient 添加主机（HTTPS）", "kRDPclient's Add host (HTTPS)", "kRDPclient のホスト追加（HTTPS）"), web);
     let r = alert(
         mtm,
-        t("端口", "Ports"),
+        t("端口", "Ports", "ポート"),
         t(
             "默认是 3389 和 443。443 被别的程序占着时改这里；改了之后在 kRDPclient 里添加主机要写「地址:端口」。保存后服务会重启，正在连着的会话会断开。",
             "The defaults are 3389 and 443. Change 443 here when another program has it; kRDPclient then adds this host as address:port. Saving restarts the service: sessions in progress drop.",
+            "デフォルトは 3389 と 443 です。443 をほかのプログラムが使っているときはここで変更してください。変更後は kRDPclient でホストを「アドレス:ポート」で追加します。保存するとサービスが再起動し、接続中のセッションは切断されます。",
         ),
-        &[t("保存并重启服务", "Save and Restart"), t("取消", "Cancel")],
+        &[t("保存并重启服务", "Save and Restart", "保存して再起動"), t("取消", "Cancel", "キャンセル")],
         Some(&view),
         false,
     );
@@ -493,7 +547,7 @@ pub fn ports_dialog(mtm: MainThreadMarker, rdp: u16, web: u16) -> Option<(u16, u
     match (num(&rdp_f), num(&web_f)) {
         (Some(a), Some(b)) if a != b => Some((a, b)),
         _ => {
-            error(mtm, t("端口没有改", "The ports were not changed"), t("要两个不同的数字，1–65535。", "Two different numbers are needed, 1–65535."));
+            error(mtm, t("端口没有改", "The ports were not changed", "ポートは変更されていません"), t("要两个不同的数字，1–65535。", "Two different numbers are needed, 1–65535.", "1〜65535 の異なる2つの数字が必要です。"));
             None
         }
     }
@@ -502,7 +556,7 @@ pub fn ports_dialog(mtm: MainThreadMarker, rdp: u16, web: u16) -> Option<(u16, u
 pub fn token_dialog(mtm: MainThreadMarker, state: &Path) {
     let token = match crate::web::new_token(state, "hyperMAC") {
         Ok(t) => t,
-        Err(e) => return error(mtm, t("没能生成 token", "Could not make a token"), &format!("{e:#}")),
+        Err(e) => return error(mtm, t("没能生成 token", "Could not make a token", "トークンを作成できませんでした"), &format!("{e:#}")),
     };
     let f = NSTextField::initWithFrame(
         NSTextField::alloc(mtm),
@@ -513,12 +567,13 @@ pub fn token_dialog(mtm: MainThreadMarker, state: &Path) {
     f.setSelectable(true);
     let r = alert(
         mtm,
-        t("kRDPclient token", "kRDPclient token"),
+        t("kRDPclient token", "kRDPclient token", "kRDPclient トークン"),
         t(
             "在 kRDPclient 里「添加 keelOS 主机」，地址填这台 Mac，token 填下面这串。它只显示这一次（hyperMAC 只存它的哈希）。",
             "In kRDPclient, \"Add keelOS host\" with this Mac's address and the token below. It is shown only this once (hyperMAC keeps only its hash).",
+            "kRDPclient で「keelOS ホストを追加」を選び、アドレスにこのMac、トークンに下の文字列を入力してください。表示されるのはこの一度だけです（hyperMAC はハッシュしか保存しません）。",
         ),
-        &[t("拷贝并关闭", "Copy and Close"), t("关闭", "Close")],
+        &[t("拷贝并关闭", "Copy and Close", "コピーして閉じる"), t("关闭", "Close", "閉じる")],
         Some(&f),
         false,
     );
@@ -532,10 +587,28 @@ pub fn token_dialog(mtm: MainThreadMarker, state: &Path) {
 /// hyperMAC's icon (assets/hypermac-1024.png, tools/mkicon.swift) as this process's: the
 /// service and the menu bar run as a bare executable (no app bundle) in a development install.
 pub fn set_app_icon(app: &NSApplication) {
-    static PNG: &[u8] = include_bytes!("../assets/hypermac-1024.png");
+    static PNG: &[u8] = include_bytes!("../../assets/hypermac-1024.png");
     use objc2::AllocAnyThread;
     let data = objc2_foundation::NSData::with_bytes(PNG);
     if let Some(img) = objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data) {
         unsafe { app.setApplicationIconImage(Some(&img)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lang, first_known};
+
+    #[test]
+    fn window_language() {
+        let l = |v: &[&str]| first_known(v.iter().map(|s| s.to_string()));
+        assert_eq!(l(&["zh-Hans-JP", "ja-JP"]), Lang::Zh);
+        assert_eq!(l(&["ja-JP", "zh-Hans-CN"]), Lang::Ja);
+        assert_eq!(l(&["en-JP", "ja-JP"]), Lang::En);
+        // a language hyperMAC does not have is passed over, not taken as English
+        assert_eq!(l(&["fr-FR", "ja-JP"]), Lang::Ja);
+        assert_eq!(l(&["zh-Hant-TW"]), Lang::Zh);
+        assert_eq!(l(&["de-DE"]), Lang::En);
+        assert_eq!(l(&[]), Lang::En);
     }
 }

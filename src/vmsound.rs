@@ -104,7 +104,7 @@ impl Resampler {
 
 /// Follow the VM's ring for one connection until `alive` is gone (the connection's display
 /// updates were dropped).
-pub fn start(name: &str, sound: crate::sound::Sound, alive: std::sync::Weak<()>) {
+pub fn start(name: &str, sound: macrdp::sound::Sound, alive: std::sync::Weak<()>) {
     let path = crate::vms::vm_dir(name).join("sound.ring");
     let name = name.to_string();
     let _ = std::thread::Builder::new().name("vm-sound".into()).spawn(move || {
@@ -142,13 +142,13 @@ pub fn start(name: &str, sound: crate::sound::Sound, alive: std::sync::Weak<()>)
             }
             let pcm: Vec<f32> = r.read(rpos, w).iter().map(|&s| s as f32 / 32767.0).collect();
             rpos = w;
-            if rate == crate::sound::RATE {
+            if rate == macrdp::sound::RATE {
                 resampler = None;
                 sound.push_vm(&pcm);
             } else {
                 if resampler.as_ref().is_none_or(|x| x.from != rate) {
                     warn!(vm = name, rate, "sound: the guest plays at another rate than 48 kHz, converted here");
-                    resampler = Some(Resampler::new(rate, crate::sound::RATE));
+                    resampler = Some(Resampler::new(rate, macrdp::sound::RATE));
                 }
                 out.clear();
                 resampler.as_mut().unwrap().run(&pcm, &mut out);

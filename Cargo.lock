@@ -1227,43 +1227,25 @@ dependencies = [
 
 [[package]]
 name = "hypermac"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "block2",
  "bytes",
  "dispatch2",
- "flate2",
- "ironrdp-cliprdr",
- "ironrdp-core",
- "ironrdp-dvc",
- "ironrdp-pdu",
- "ironrdp-rdpsnd",
- "ironrdp-server",
- "ironrdp-svc",
  "libc",
- "md4",
+ "macrdp",
  "objc2",
  "objc2-app-kit",
- "objc2-core-audio",
- "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-graphics",
- "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation",
- "objc2-screen-capture-kit",
- "objc2-video-toolbox",
- "opus2",
- "rcgen",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-rustls",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1825,6 +1807,48 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "macrdp"
+version = "1.6.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "block2",
+ "bytes",
+ "dispatch2",
+ "flate2",
+ "ironrdp-cliprdr",
+ "ironrdp-core",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-rdpsnd",
+ "ironrdp-server",
+ "ironrdp-svc",
+ "libc",
+ "md4",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "objc2-video-toolbox",
+ "opus2",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "matchers"

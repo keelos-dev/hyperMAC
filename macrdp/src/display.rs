@@ -16,6 +16,10 @@ pub struct Display {
     sound: Option<crate::sound::Sound>,
     /// "mute the Mac while remote" (tap.rs), independent of the sound switch
     mute: crate::tap::MuteSwitch,
+    /// "fit" (vdisplay.rs): the display takes the client's shape at the login
+    fit: bool,
+    /// this session's claim on the virtual display: its size stays while the session lasts
+    hold: Option<crate::vdisplay::Hold>,
 }
 
 impl Display {
@@ -25,7 +29,12 @@ impl Display {
         sound: Option<crate::sound::Sound>,
         mute: crate::tap::MuteSwitch,
     ) -> Self {
-        Self { screen, video, sound, mute }
+        Self { screen, video, sound, mute, fit: false, hold: None }
+    }
+
+    pub fn fit(mut self, on: bool) -> Self {
+        self.fit = on;
+        self
     }
 }
 
@@ -36,6 +45,26 @@ impl RdpServerDisplay for Display {
             width: self.screen.width.min(u32::from(u16::MAX)) as u16,
             height: self.screen.height.min(u32::from(u16::MAX)) as u16,
         }
+    }
+
+    /// The client's size, before the first picture. With "fit" on, a Mac without a monitor
+    /// gets a virtual display of the client's shape (vdisplay.rs) and the session has that.
+    /// A client that does not take a size from the server (no desktop resize flag) is not
+    /// asked, and gets the display as it is.
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        // (id 0: no display of this Mac behind this session, lib.rs)
+        if self.fit && self.hold.is_none() && self.screen.id != 0 {
+            let want = (u32::from(client_size.width), u32::from(client_size.height));
+            match tokio::task::spawn_blocking(move || crate::vdisplay::fit(want)).await {
+                Ok(Some((hold, screen))) => {
+                    self.hold = Some(hold);
+                    self.screen = screen;
+                }
+                Ok(None) => {}
+                Err(e) => warn!("fit: {e}"),
+            }
+        }
+        self.size().await
     }
 
     async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {

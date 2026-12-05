@@ -5,7 +5,7 @@ changes this file, and in the release after `7a4c558`. What exists:
 
 - **The channel**: every macOS guest gets a shared directory of its own (`<VM folder>/share` on the host,
   `/Volumes/My Shared Files` in the guest; `vm/src/vm.rs`). The host writes `hypermac-host` into it.
-- **The guest** (`src/guest.rs`): a hyperMAC that runs in a virtual machine and finds that mark writes
+- **The guest** (`macrdp/src/guest.rs`): a hyperMAC that runs in a virtual machine and finds that mark writes
   `hypermac-guest.json` there (`token`, `cert_sha256`, `rdp_port`, `build`). The token is its own, made
   for the host, written again unchanged at each start; a new one when it was revoked in the guest or when
   the machine is a copy (`kern.uuid` differs). Checked every 15 s.
@@ -77,7 +77,7 @@ share. The account and password do that today. A channel the host gives the VM d
   with `VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag`; macOS 13+ guests mount it by
   themselves under `/Volumes/My Shared Files`). One directory per VM, in the VM's folder, nothing
   else in it.
-- The hyperMAC in the guest already knows it is a guest (`kern.hv_vmm_present`, `src/ui.rs`
+- The hyperMAC in the guest already knows it is a guest (`kern.hv_vmm_present`, `macrdp/src/ui.rs`
   `can_virtualize`). There, when the directory is mounted, it makes a token for the host
   (`web::new_token`, named like the manual one: "host …") and writes token, certificate SHA-256 and
   RDP port into the directory: the same three values `guest-rdp.json` holds now.

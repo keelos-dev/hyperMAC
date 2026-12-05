@@ -5,6 +5,12 @@ hyperMAC's own changes to IronRDP, applied after ironrdp-keel.patch (tools/vendo
   Without it a part the client lost stayed lost while the picture did not change there
   (kRDPclient on a VM whose screen was still: black but for the tiles that moved).
 
+- ironrdp-acceptor: `Acceptor::set_desktop_size_chooser`. With the client's desktop size
+  honored, the size negotiated is what the chooser makes of the client's (macRDP's "fit": a
+  Mac without a monitor gets a virtual display of 1920x1080 or 1920x1200, the nearer shape),
+  so the session starts at the display's size. Negotiating the client's own size and resizing
+  after the login left kRDPclient without its keelOS::Video channel (2026-12-05).
+
 --- a/crates/ironrdp-server/src/encoder/mod.rs
 +++ b/crates/ironrdp-server/src/encoder/mod.rs
 @@ -241,6 +241,13 @@
@@ -53,3 +59,45 @@ hyperMAC's own changes to IronRDP, applied after ironrdp-keel.patch (tools/vendo
                          match Self::dispatch_display_update(
                              update,
                              &mut display_writer,
+--- a/crates/ironrdp-acceptor/src/connection.rs
++++ b/crates/ironrdp-acceptor/src/connection.rs
+@@ -227,6 +227,14 @@
+     NtHash([u8; 16]),
+ }
+ 
++static DESKTOP_SIZE_CHOOSER: core::sync::atomic::AtomicPtr<()> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
++
++fn desktop_size_chooser() -> Option<fn(DesktopSize) -> DesktopSize> {
++    let p = DESKTOP_SIZE_CHOOSER.load(core::sync::atomic::Ordering::Relaxed);
++    // SAFETY: only ever stored from a `fn(DesktopSize) -> DesktopSize` (set_desktop_size_chooser)
++    (!p.is_null()).then(|| unsafe { core::mem::transmute::<*mut (), fn(DesktopSize) -> DesktopSize>(p) })
++}
++
+ impl Acceptor {
+     /// keel: CredSSP asks `lookup` for the password of the user name the client sent, instead
+     /// of comparing with the one set of credentials given to [`Acceptor::new`].
+@@ -316,6 +324,14 @@
+     /// handler, leave this disabled.
+     ///
+     /// [`RdpServerDisplay`]: <https://docs.rs/ironrdp-server/latest/ironrdp_server/trait.RdpServerDisplay.html>
++    /// hyperMAC (ironrdp-hypermac.patch): with `set_honor_client_desktop_size` on, the size
++    /// negotiated is `choose(what the client asked for)` instead of the client's own. For a
++    /// display that has a few sizes to offer and picks the nearest: the session starts at the
++    /// size the display will have, with no resize after it. One for the process.
++    pub fn set_desktop_size_chooser(choose: fn(DesktopSize) -> DesktopSize) {
++        DESKTOP_SIZE_CHOOSER.store(choose as *mut (), core::sync::atomic::Ordering::Relaxed);
++    }
++
+     pub fn set_honor_client_desktop_size(&mut self, max: Option<DesktopSize>) {
+         self.honor_client_desktop_size = max;
+     }
+@@ -918,6 +934,9 @@
+                     let clamped_width = requested_width.min(max.width);
+                     let clamped_height = requested_height.min(max.height);
+                     if let Some(client_size) = validate_desktop_size(clamped_width, clamped_height) {
++                        // hyperMAC (ironrdp-hypermac.patch): the size the server has for a
++                        // client that asks for this one, see `Acceptor::set_desktop_size_chooser`
++                        let client_size = desktop_size_chooser().map_or(client_size, |choose| choose(client_size));
+                         if client_size != self.desktop_size {
+                             debug!(
+                                 requested = ?DesktopSize { width: requested_width, height: requested_height },

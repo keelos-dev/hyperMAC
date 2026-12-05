@@ -45,6 +45,28 @@ use std::path::PathBuf;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+/// The menus' language, by the same rule as the app's window (src/gui.rs `lang`): the first of
+/// the preferred languages that is Chinese, English or Japanese; MACRDP_UI_LANG=zh|en|ja overrides.
+/// 0 = Chinese, 1 = English, 2 = Japanese.
+fn lang() -> usize {
+    static LANG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LANG.get_or_init(|| {
+        let of = |c: &str| {
+            let c = c.to_ascii_lowercase();
+            [("zh", 0), ("en", 1), ("ja", 2)].into_iter().find(|(p, _)| c.starts_with(p)).map(|(_, l)| l)
+        };
+        if let Some(l) = std::env::var("MACRDP_UI_LANG").ok().as_deref().and_then(of) {
+            return l;
+        }
+        objc2_foundation::NSLocale::preferredLanguages().iter().find_map(|l| of(&l.to_string())).unwrap_or(1)
+    })
+}
+
+/// A menu text in that language.
+pub(crate) fn ui_text(zh: &'static str, en: &'static str, ja: &'static str) -> objc2::rc::Retained<objc2_foundation::NSString> {
+    objc2_foundation::NSString::from_str([zh, en, ja][lang()])
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct VmConf {
     pub os: String,

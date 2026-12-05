@@ -77,6 +77,12 @@ signed release from GitHub instead. `target/release/hypermac uninstall` removes 
 
 ## Rules of the tree
 
+- Two crates in one workspace. `macrdp/` is macRDP: the RDP server for this Mac's own desktop, its
+  window and menu bar icon, a library plus a small program of its own (`macrdp`). The root crate
+  (`src/`) is hyperMAC: macRDP plus the virtual machines' side (`vms.rs`, `vmui.rs`, `vmwin.rs`).
+  macRDP must not name the virtual machines: what hyperMAC adds goes through
+  `macrdp/src/ext.rs` (`Extension`). `macrdp` alone still calls itself hyperMAC (state folder,
+  bundle id, LaunchAgent labels): do not install it beside hyperMAC.
 - `vm/bhyve/freebsd/` is FreeBSD's source, unchanged. Never edit it. Changes are numbered patches
   in `vm/bhyve/patches/` (`upstream/`: could go to FreeBSD; `macos/`: only for this port), made
   with `vm/bhyve/mkpatch.sh`. Edit in `vm/bhyve/build/src`, then run mkpatch. `vm/bhyve/README.md`
@@ -88,7 +94,7 @@ signed release from GitHub instead. `target/release/hypermac uninstall` removes 
   sure: `ctl NAME kill`.
 - Do not restart or unload `dev.keelos.hypermac` (the service) without asking: it may be how the
   person is connected to this Mac right now.
-- Tests: `cargo test --release` in the root. There is no automated test of the virtual machines;
+- Tests: `cargo test --release --workspace` in the root (most of them are macRDP's, in `macrdp/`). There is no automated test of the virtual machines;
   say plainly what you ran and what you only compiled.
 - Releases are made by the maintainer (`tools/package.sh` needs a Developer ID certificate and a
   notarization profile). This repository receives one commit per release from a private

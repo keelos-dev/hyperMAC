@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ironrdp_server::{
+use macrdp::ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayUpdate, KeyboardEvent, MouseButton, MouseEvent, PixelFormat, RdpServerDisplay,
     RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult,
 };
@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 /// The VM a connection logged in to (its name); None: this Mac's own desktop.
-pub type Slot = Arc<Mutex<Option<String>>>;
+pub use macrdp::ext::Slot;
 
 pub fn root() -> PathBuf {
     if let Some(s) = std::env::var_os("HYPERMAC_STATE") {
@@ -283,7 +283,7 @@ pub fn unpair(name: &str) {
 /// The pairing the guest's hyperMAC wrote by itself into the directory shared with it
 /// (src/guest.rs; vm/src/vm.rs makes the share), else the one made by hand in the window.
 fn pairing(name: &str) -> Option<serde_json::Value> {
-    [dir(name).join("share").join(crate::guest::GUEST_FILE), dir(name).join(PAIRING)]
+    [dir(name).join("share").join(macrdp::guest::GUEST_FILE), dir(name).join(PAIRING)]
         .iter()
         .find_map(|p| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).ok()?).ok())
         .filter(|p| p.get("token").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()))
@@ -291,7 +291,7 @@ fn pairing(name: &str) -> Option<serde_json::Value> {
 
 /// Paired by itself (the window then has no pairing to offer).
 pub fn auto_paired(name: &str) -> bool {
-    dir(name).join("share").join(crate::guest::GUEST_FILE).exists()
+    dir(name).join("share").join(macrdp::guest::GUEST_FILE).exists()
 }
 
 /// `rdp_direct` for the running guest `name`, or why there is none (`rdp_direct_why`, shown by
@@ -301,7 +301,7 @@ fn direct(name: &str) -> Result<serde_json::Value, &'static str> {
         return Err("the virtual machine has no address yet");
     };
     let Some(p) = pairing(name) else {
-        return Err(if dir(name).join("share").join(crate::guest::HOST_MARK).exists() {
+        return Err(if dir(name).join("share").join(macrdp::guest::HOST_MARK).exists() {
             "hyperMAC is not installed in the virtual machine, or nobody is logged in there"
         } else {
             "restart the virtual machine once: it was started by a hyperMAC from before automatic pairing"
@@ -469,7 +469,7 @@ pub struct VmDisplay {
     slot: Slot,
     /// keelOS::Video (video.rs): kRDPclient gets the VM's picture as H.264 too. Bitmaps of a
     /// screen that changes everywhere (a game, a film) are megabytes a frame: 4 a second.
-    video: Option<crate::video::Video>,
+    video: Option<macrdp::video::Video>,
     /// the size the connection was last told (Display::size, also when it was this Mac's,
     /// asked before the login named the VM): the first frame of another size says so
     told: Arc<Mutex<(u32, u32)>>,
@@ -478,15 +478,15 @@ pub struct VmDisplay {
     /// screen, e.g. Windows setup's, otherwise stayed black but for the parts that moved)
     refresh: Arc<std::sync::atomic::AtomicU32>,
     /// this connection's RDPSND (sound.rs): the VM's sound card feeds it (vmsound.rs)
-    sound: Option<crate::sound::Sound>,
+    sound: Option<macrdp::sound::Sound>,
 }
 
 impl VmDisplay {
     pub fn new(
         slot: Slot,
         refresh: Arc<std::sync::atomic::AtomicU32>,
-        video: Option<crate::video::Video>,
-        sound: Option<crate::sound::Sound>,
+        video: Option<macrdp::video::Video>,
+        sound: Option<macrdp::sound::Sound>,
     ) -> Self {
         Self { slot, refresh, video, sound, told: Default::default() }
     }
@@ -557,7 +557,7 @@ impl RdpServerDisplay for VmDisplay {
                 return warn!(vm = name, "no screen.shm");
             };
             let (mut last, mut size) = (0u64, told);
-            let mut enc: Option<(crate::encoder::Encoder, u32)> = None;
+            let mut enc: Option<(macrdp::encoder::Encoder, u32)> = None;
             // The lossless picture (indexed.rs) while the screen has few colours (a text
             // console, a boot menu): `few`. `had`: the picture the client has and its stream,
             // for sending only what changed. In H.264 the screen is looked at once a second.
@@ -600,18 +600,18 @@ impl RdpServerDisplay for VmDisplay {
                             few = false;
                         } else if !few && std::time::Instant::now() >= look_at {
                             look_at = std::time::Instant::now() + Duration::from_secs(1);
-                            made = crate::indexed::encode(&pix, w as usize, whole);
+                            made = macrdp::indexed::encode(&pix, w as usize, whole);
                             few = made.is_some();
                             if few {
                                 info!(w, h, "VM video: a screen of few colours, lossless from here");
                             }
                         }
                         match v.begin(w, h, few) {
-                            crate::video::Go::Encode { stream, key, indexed: true } => {
+                            macrdp::video::Go::Encode { stream, key, indexed: true } => {
                                 enc = None;
                                 let before = had.as_ref().filter(|(p, s)| *s == stream && p.len() == pix.len() && !key);
                                 let rect = match before {
-                                    Some((p, _)) => crate::indexed::changed(p, &pix, w as usize, h as usize),
+                                    Some((p, _)) => macrdp::indexed::changed(p, &pix, w as usize, h as usize),
                                     None => Some(whole),
                                 };
                                 let Some(rect) = rect else {
@@ -619,9 +619,9 @@ impl RdpServerDisplay for VmDisplay {
                                     continue;
                                 };
                                 let key = before.is_none();
-                                match made.filter(|_| key).or_else(|| crate::indexed::encode(&pix, w as usize, rect)) {
+                                match made.filter(|_| key).or_else(|| macrdp::indexed::encode(&pix, w as usize, rect)) {
                                     Some(data) => {
-                                        v.frame_out(stream, key, &data, crate::video::now_us());
+                                        v.frame_out(stream, key, &data, macrdp::video::now_us());
                                         had = Some((pix, stream));
                                     }
                                     None => {
@@ -636,12 +636,12 @@ impl RdpServerDisplay for VmDisplay {
                                 }
                                 continue;
                             }
-                            crate::video::Go::Encode { stream, key, indexed: false } => {
+                            macrdp::video::Go::Encode { stream, key, indexed: false } => {
                                 had = None;
                                 if enc.as_ref().map(|(_, s)| *s) != Some(stream) {
                                     enc = None; // the old stream's encoder, and its drain thread, go
                                     let (ow, oh) = v.stream_size();
-                                    match crate::encoder::Encoder::new(ow, oh, v.fps() as u32, v.kbps()) {
+                                    match macrdp::encoder::Encoder::new(ow, oh, v.fps() as u32, v.kbps()) {
                                         Ok((e, rx)) => {
                                             let v = v.clone();
                                             std::thread::spawn(move || {
@@ -663,25 +663,25 @@ impl RdpServerDisplay for VmDisplay {
                                     let pb = pixel_buffer(w as usize, h as usize, &pix);
                                     let t_buf = t1.elapsed().as_micros() as u64;
                                     let t2 = std::time::Instant::now();
-                                    let ok = pb.is_some_and(|pb| e.encode(&pb, crate::video::now_us(), key).map_err(|err| warn!("H.264 encode: {err:#}")).is_ok());
+                                    let ok = pb.is_some_and(|pb| e.encode(&pb, macrdp::video::now_us(), key).map_err(|err| warn!("H.264 encode: {err:#}")).is_ok());
                                     if !ok {
                                         v.abort(stream);
                                     }
                                     cost = (cost.0 + 1, cost.1, cost.2 + t_read, cost.3 + t_buf, cost.4 + t2.elapsed().as_micros() as u64, cost.5);
                                     if cost.0 == 600 {
                                         let n = cost.0 as u64;
-                                        tracing::debug!(fps = format!("{:.1}", 600.0 / cost.5.elapsed().as_secs_f64()), busy = cost.1, encoder_dropped = crate::encoder::DROPPED.load(Ordering::Relaxed), read_us = cost.2 / n, buffer_us = cost.3 / n, encode_us = cost.4 / n, "VM video: 600 frames");
+                                        tracing::debug!(fps = format!("{:.1}", 600.0 / cost.5.elapsed().as_secs_f64()), busy = cost.1, encoder_dropped = macrdp::encoder::DROPPED.load(Ordering::Relaxed), read_us = cost.2 / n, buffer_us = cost.3 / n, encode_us = cost.4 / n, "VM video: 600 frames");
                                         cost = (0, 0, 0, 0, 0, std::time::Instant::now());
                                     }
                                     continue; // (the next read waits for the next frame)
                                 }
                             }
-                            crate::video::Go::Busy => {
+                            macrdp::video::Go::Busy => {
                                 cost.1 += 1;
                                 std::thread::sleep(Duration::from_millis(4));
                                 continue; // the client has enough in flight: this frame is dropped
                             }
-                            crate::video::Go::NoVideo => enc = None,
+                            macrdp::video::Go::NoVideo => enc = None,
                         }
                     }
                     let (Some(wn), Some(hn), Some(st)) =
@@ -884,7 +884,7 @@ pub struct Display<M> {
     pub mac: M,
     pub vm: VmDisplay,
     /// set once the session turns out to be on a VM (status.json's vm_sessions)
-    pub on_vm: Option<crate::shutdown::OnVm>,
+    pub on_vm: Option<macrdp::shutdown::OnVm>,
 }
 
 #[async_trait]
@@ -895,12 +895,21 @@ impl<M: RdpServerDisplay + Send> RdpServerDisplay for Display<M> {
         s
     }
 
+    /// The client's size, before the first picture: this Mac's display may take its shape
+    /// (macRDP's "fit"); a VM's screen is what the guest made it.
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        if self.slot.lock().unwrap().is_none() {
+            self.mac.request_initial_size(client_size).await;
+        }
+        self.size().await
+    }
+
     async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         let vm = self.slot.lock().unwrap().clone();
         match vm {
             Some(name) => {
                 info!(vm = name, "session on a VM");
-                self.on_vm.get_or_insert_with(crate::shutdown::OnVm::new);
+                self.on_vm.get_or_insert_with(macrdp::shutdown::OnVm::new);
                 self.vm.updates().await
             }
             None => self.mac.updates().await,

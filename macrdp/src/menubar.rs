@@ -165,10 +165,10 @@ pub fn run(state: &Path) -> anyhow::Result<()> {
         menu.addItem(&i);
         i
     };
-    entry(t("打开 hyperMAC…", "Open hyperMAC…"), sel!(open:));
+    entry(t("打开 hyperMAC…", "Open hyperMAC…", "hyperMAC を開く…"), sel!(open:));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let disconnect = entry(t("断开当前连接", "Disconnect"), sel!(disconnect:));
-    let pause = entry(t("暂停远程", "Pause Remote"), sel!(pause:));
+    let disconnect = entry(t("断开当前连接", "Disconnect", "現在の接続を切断"), sel!(disconnect:));
+    let pause = entry(t("暂停远程", "Pause Remote", "リモートを一時停止"), sel!(pause:));
     item.setMenu(Some(&menu));
 
     let exe = std::env::current_exe()?;
@@ -207,19 +207,20 @@ pub fn set_paused(mtm: MainThreadMarker, state: &Path, paused: bool) -> bool {
     if paused && status(state).connections > 0 {
         let go = gui::ask(
             mtm,
-            t("暂停远程？", "Pause remote access?"),
+            t("暂停远程？", "Pause remote access?", "リモートを一時停止しますか？"),
             t(
                 "现在连着的会话不受影响；但断开以后就连不进来了，要在这台 Mac 上点「恢复远程」才行。如果你正是远程连着这台 Mac，请想清楚。",
                 "The session connected now stays; but once it ends, nobody can connect until \"Resume Remote\" is chosen on this Mac. If you are connected to this Mac remotely right now, think twice.",
+                "今接続中のセッションはそのままですが、切断したあとは、このMacで「リモートを再開」を選ぶまで誰も接続できなくなります。今このMacにリモートで接続しているなら、よく考えてください。",
             ),
-            &[t("取消", "Cancel"), t("暂停", "Pause")],
+            &[t("取消", "Cancel", "キャンセル"), t("暂停", "Pause", "一時停止")],
         );
         if go != 1 {
             return false;
         }
     }
     if let Err(e) = crate::settings::set(state, "paused", paused) {
-        gui::error(mtm, t("没能保存", "Could not save"), &format!("{e:#}"));
+        gui::error(mtm, t("没能保存", "Could not save", "保存できませんでした"), &format!("{e:#}"));
         return false;
     }
     true
@@ -233,7 +234,7 @@ fn refresh() {
         let mut m = m.borrow_mut();
         let Some(m) = m.as_mut() else { return };
         m.disconnect.setEnabled(now.running && now.connections > 0);
-        m.pause.setTitle(&ns(if now.paused { t("恢复远程", "Resume Remote") } else { t("暂停远程", "Pause Remote") }));
+        m.pause.setTitle(&ns(if now.paused { t("恢复远程", "Resume Remote", "リモートを再開") } else { t("暂停远程", "Pause Remote", "リモートを一時停止") }));
         if m.shown == Some(now) {
             return;
         }
@@ -241,13 +242,13 @@ fn refresh() {
         // always shown (user 2026-11-10: "一直显示就行"): hiding it while a client is connected
         // left no way to open the window from that very session
         let (symbol, tip) = if !now.running {
-            ("display.trianglebadge.exclamationmark", t("hyperMAC：服务没在运行", "hyperMAC: the service is not running"))
+            ("display.trianglebadge.exclamationmark", t("hyperMAC：服务没在运行", "hyperMAC: the service is not running", "hyperMAC：サービスが実行されていません"))
         } else if now.paused {
-            ("pause.rectangle", t("hyperMAC：已暂停，不接受新连接", "hyperMAC: paused, no new connections"))
+            ("pause.rectangle", t("hyperMAC：已暂停，不接受新连接", "hyperMAC: paused, no new connections", "hyperMAC：一時停止中、新しい接続を受け付けません"))
         } else if now.connections > 0 {
-            ("inset.filled.rectangle.and.person.filled", t("hyperMAC：有人连着", "hyperMAC: connected"))
+            ("inset.filled.rectangle.and.person.filled", t("hyperMAC：有人连着", "hyperMAC: connected", "hyperMAC：接続中"))
         } else {
-            ("display", t("hyperMAC：等待连接", "hyperMAC: waiting for connections"))
+            ("display", t("hyperMAC：等待连接", "hyperMAC: waiting for connections", "hyperMAC：接続待ち"))
         };
         // waiting / connected: hyperMAC's own mark (tools/mkmenuicon.py); paused and not
         // running keep their system symbols, they say what is wrong
@@ -322,7 +323,7 @@ pub fn hand_over(state: &Path, exe: &Path) -> anyhow::Result<()> {
 
 /// The menu bar mark: the app icon's cards as a template (18 pt, from a 36 px PNG).
 fn menubar_mark() -> Option<Retained<NSImage>> {
-    static PNG: &[u8] = include_bytes!("../assets/menubar.png");
+    static PNG: &[u8] = include_bytes!("../../assets/menubar.png");
     use objc2::AllocAnyThread;
     let data = objc2_foundation::NSData::with_bytes(PNG);
     let img = NSImage::initWithData(NSImage::alloc(), &data)?;

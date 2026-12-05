@@ -368,6 +368,9 @@ impl RdpServerInputHandler for Input {
                     self.buttons &= !bit;
                 }
                 self.post_mouse(if pressed { down_kind } else { up_kind }, cg);
+                if !pressed && bit == 1 {
+                    crate::focus::clicked((x, y), crate::cursor::ibeam());
+                }
             }
             MouseEvent::VerticalScroll { value } => self.scroll(value, 0),
             MouseEvent::HorizontalScroll { value } => self.scroll(0, value),

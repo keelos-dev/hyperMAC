@@ -53,8 +53,21 @@ pub fn start() -> tokio::sync::mpsc::Receiver<DisplayUpdate> {
     rx
 }
 
+/// The system cursor is the I-beam now (focus.rs: a click with it, where the Accessibility
+/// API cannot see, is taken for a click into a text field).
+static IBEAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn ibeam() -> bool {
+    IBEAM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn run(tx: tokio::sync::mpsc::Sender<DisplayUpdate>) {
     let mut last: Option<u64> = None;
+    // the I-beam's shape, as `current` hashes a cursor
+    let ibeam_hash = objc2::rc::autoreleasepool(|_| ibeam_cursor().and_then(|c| of(&c))).map(|(hash, _)| hash);
+    if ibeam_hash.is_none() {
+        info!("no I-beam cursor to compare with: a text field is not guessed from it");
+    }
     let mut said_nil = false;
     let mut follow = Follow::default();
     // asked again every AX_POLL: the person may grant it while the session is up
@@ -79,6 +92,7 @@ fn run(tx: tokio::sync::mpsc::Sender<DisplayUpdate>) {
             }
         }
         let shape = objc2::rc::autoreleasepool(|_| current());
+        IBEAM.store(shape.as_ref().is_some_and(|(hash, _)| Some(*hash) == ibeam_hash), std::sync::atomic::Ordering::Relaxed);
         match shape {
             Some((hash, update)) if last != Some(hash) => {
                 if let DisplayUpdate::RGBAPointer(p) = &update {
@@ -97,6 +111,23 @@ fn run(tx: tokio::sync::mpsc::Sender<DisplayUpdate>) {
             None => {}
         }
         std::thread::sleep(POLL);
+    }
+}
+
+/// AppKit's I-beam, None when it has none. In a process that never made its NSApplication (the
+/// service) +[NSCursor IBeamCursor] answers nil on macOS 27.2 until +[NSCursor currentCursor]
+/// was asked once: that sets AppKit's own cursors up, from any thread, without making an
+/// NSApplication or checking in with LaunchServices (see bitmap(); tested 2026-11-25).
+/// objc2-app-kit's `NSCursor::IBeamCursor()` panics on nil: the cursor thread died at the
+/// start of every session from a597418 on, so no shape at all reached the client (it kept its
+/// arrow over text and window edges; user, 2026-11-25). Hence asked here with nil allowed.
+fn ibeam_cursor() -> Option<objc2::rc::Retained<objc2_app_kit::NSCursor>> {
+    use objc2::ClassType;
+    let class = objc2_app_kit::NSCursor::class();
+    // SAFETY: class methods with no arguments that return an autoreleased NSCursor or nil.
+    unsafe {
+        let _: Option<objc2::rc::Retained<objc2_app_kit::NSCursor>> = objc2::msg_send![class, currentCursor];
+        objc2::msg_send![class, IBeamCursor]
     }
 }
 
@@ -153,6 +184,11 @@ impl Follow {
 fn current() -> Option<(u64, DisplayUpdate)> {
     #[allow(deprecated)]
     let cursor = objc2_app_kit::NSCursor::currentSystemCursor()?;
+    of(&cursor)
+}
+
+/// A cursor as an RDP pointer update and a hash of its shape.
+fn of(cursor: &objc2_app_kit::NSCursor) -> Option<(u64, DisplayUpdate)> {
     let image = cursor.image();
     let size = image.size();
     let hot = cursor.hotSpot();
@@ -239,6 +275,33 @@ mod tests {
         // the client moves again: that is where it is now
         let client = Some(((520.0, 310.0), ms(600)));
         assert!(f.step(Some((520.0, 310.0)), client, ms(1000)).is_none());
+    }
+
+    /// The test process has no NSApplication, as the service has none: asking for the I-beam
+    /// must not panic there.
+    #[test]
+    fn the_ibeam_may_be_missing() {
+        objc2::rc::autoreleasepool(|_| {
+            let _ = ibeam_cursor().and_then(|c| of(&c));
+        });
+    }
+
+    /// Needs a logged-in Mac. Says for 15 s whether the system cursor is taken for the I-beam:
+    /// put the pointer over text and off it. `cargo test ibeam_seen -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn ibeam_seen_in_the_system_cursor() {
+        let ibeam = objc2::rc::autoreleasepool(|_| ibeam_cursor().and_then(|c| of(&c))).map(|(hash, _)| hash);
+        let ibeam = ibeam.expect("an I-beam without an NSApplication");
+        let mut last = None;
+        for _ in 0..150 {
+            let now = objc2::rc::autoreleasepool(|_| current()).map(|(hash, _)| hash == ibeam);
+            if now != last {
+                println!("I-beam: {now:?}");
+                last = now;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Needs a logged-in Mac (an ssh session in it is enough): `cargo test cursor -- --ignored`.

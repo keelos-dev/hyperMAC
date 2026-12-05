@@ -5,7 +5,7 @@
 macOS guest 里也可以装 hyperMAC 自己远程；安装、登录窗、救援时用控制台或 VNC。
 
 这里是 VM 程序本身：每台 VM 一个 `hypermac run NAME` 进程。管理界面在主窗口的「虚拟机」tab
-（根目录 `src/ui/vmui.rs`），它调用的就是这个程序。前期调研在根目录 `docs/vm-plan.md`、`docs/vm-notes.md`。
+（根目录 `src/vmui.rs`），它调用的就是这个程序。前期调研在根目录 `docs/vm-plan.md`、`docs/vm-notes.md`。
 
 ## 要求
 

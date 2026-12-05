@@ -624,16 +624,15 @@ fn start_button(mtm: MainThreadMarker, show: bool) {
             button.setToolTip(Some(&NSString::from_str("Windows")));
         }
         // a click opens this menu
-        let zh = objc2_foundation::NSLocale::preferredLanguages().firstObject().is_some_and(|l| l.to_string().starts_with("zh"));
-        let t = |z: &'static str, e: &'static str| NSString::from_str(if zh { z } else { e });
+        let t = crate::ui_text;
         let menu = objc2_app_kit::NSMenu::new(mtm);
         let empty = NSString::from_str("");
         for (title, action) in [
-            (t("开始菜单", "Start Menu"), Some(objc2::sel!(start:))),
-            (t("桌面上的项目", "Items on the Desktop"), Some(objc2::sel!(desktop:))),
-            (t("文件资源管理器", "File Explorer"), Some(objc2::sel!(files:))),
+            (t("开始菜单", "Start Menu", "スタート メニュー"), Some(objc2::sel!(start:))),
+            (t("桌面上的项目", "Items on the Desktop", "デスクトップ上の項目"), Some(objc2::sel!(desktop:))),
+            (t("文件资源管理器", "File Explorer", "エクスプローラー"), Some(objc2::sel!(files:))),
             (empty.clone(), None),
-            (t("关闭融合模式", "End Coherence"), Some(objc2::sel!(off:))),
+            (t("关闭融合模式", "End Coherence", "コヒーレンスを終了"), Some(objc2::sel!(off:))),
         ] {
             match action {
                 Some(a) => {

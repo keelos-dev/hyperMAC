@@ -424,8 +424,7 @@ pub fn regular(mtm: MainThreadMarker) {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     set_app_icon(&app);
     if app.mainMenu().is_none() {
-        let zh = objc2_foundation::NSLocale::preferredLanguages().firstObject().is_some_and(|l| l.to_string().starts_with("zh"));
-        let t = |z: &'static str, e: &'static str| NSString::from_str(if zh { z } else { e });
+        let t = crate::ui_text;
         let empty = NSString::from_str("");
         let item = |menu: &NSMenu, title: &NSString, action: objc2::runtime::Sel| unsafe {
             menu.addItemWithTitle_action_keyEquivalent(title, Some(action), &empty);
@@ -433,18 +432,18 @@ pub fn regular(mtm: MainThreadMarker) {
         let bar = NSMenu::new(mtm);
         // the first menu is the program's: the system gives it the program's name
         let app_menu = NSMenu::new(mtm);
-        item(&app_menu, &t("隐藏 hyperMAC", "Hide hyperMAC"), objc2::sel!(hide:));
-        item(&app_menu, &t("隐藏其他", "Hide Others"), objc2::sel!(hideOtherApplications:));
-        item(&app_menu, &t("全部显示", "Show All"), objc2::sel!(unhideAllApplications:));
+        item(&app_menu, &t("隐藏 hyperMAC", "Hide hyperMAC", "hyperMAC を隠す"), objc2::sel!(hide:));
+        item(&app_menu, &t("隐藏其他", "Hide Others", "ほかを隠す"), objc2::sel!(hideOtherApplications:));
+        item(&app_menu, &t("全部显示", "Show All", "すべてを表示"), objc2::sel!(unhideAllApplications:));
         if QUIT.load(Ordering::Relaxed) {
             app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-            item(&app_menu, &t("关闭这台虚拟机的窗口（虚拟机继续运行）", "Close This Machine's Windows (it keeps running)"), objc2::sel!(terminate:));
+            item(&app_menu, &t("关闭这台虚拟机的窗口（虚拟机继续运行）", "Close This Machine's Windows (it keeps running)", "この仮想マシンのウインドウを閉じる（仮想マシンは動き続けます）"), objc2::sel!(terminate:));
         }
-        let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &t("窗口", "Window"));
-        item(&window_menu, &t("最小化", "Minimize"), objc2::sel!(performMiniaturize:));
-        item(&window_menu, &t("缩放", "Zoom"), objc2::sel!(performZoom:));
+        let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &t("窗口", "Window", "ウインドウ"));
+        item(&window_menu, &t("最小化", "Minimize", "しまう"), objc2::sel!(performMiniaturize:));
+        item(&window_menu, &t("缩放", "Zoom", "拡大/縮小"), objc2::sel!(performZoom:));
         window_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        item(&window_menu, &t("前置全部窗口", "Bring All to Front"), objc2::sel!(arrangeInFront:));
+        item(&window_menu, &t("前置全部窗口", "Bring All to Front", "すべてを手前に移動"), objc2::sel!(arrangeInFront:));
         for m in [&app_menu, &window_menu] {
             let holder = NSMenuItem::new(mtm);
             holder.setSubmenu(Some(m));

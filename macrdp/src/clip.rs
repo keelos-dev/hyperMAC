@@ -23,7 +23,8 @@ use ironrdp_cliprdr::pdu::{
 };
 use ironrdp_core::impl_as_any;
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItemDataProvider, NSPasteboardTypeString};
+use objc2_foundation::NSObjectProtocol;
 use objc2_foundation::NSString;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
@@ -133,15 +134,21 @@ objc2::define_class!(
     #[name = "HMClipOwner"]
     struct Owner;
 
-    impl Owner {
+    unsafe impl NSObjectProtocol for Owner {}
+
+    // (an item's data provider, not the pasteboard's owner: the pasteboard is written with
+    // writeObjects, which keeps the "this Mac only" option; declareTypes cleared it again, and
+    // the promise went to the user's iPhone by Universal Clipboard, 2026-11-22)
+    unsafe impl NSPasteboardItemDataProvider for Owner {
         /// AppKit, on the child's main thread: something reads the promised picture.
-        #[unsafe(method(pasteboard:provideDataForType:))]
-        fn provide_data(&self, pb: &NSPasteboard, kind: &NSString) {
-            provide(pb, crate::clipimg::is_tiff(kind));
+        #[unsafe(method(pasteboard:item:provideDataForType:))]
+        fn provide_data(&self, _pb: Option<&NSPasteboard>, item: &objc2_app_kit::NSPasteboardItem, kind: &NSString) {
+            provide(item, crate::clipimg::is_tiff(kind));
         }
 
-        #[unsafe(method(pasteboardChangedOwner:))]
-        fn changed_owner(&self, _pb: &NSPasteboard) {
+        /// The pasteboard holds something else now.
+        #[unsafe(method(pasteboardFinishedWithDataProvider:))]
+        fn finished(&self, _pb: &NSPasteboard) {
             OWNER_CHANGED.store(true, Ordering::Relaxed);
         }
     }
@@ -156,11 +163,13 @@ pub fn promise_command() -> anyhow::Result<()> {
         fn CFRunLoopRunInMode(mode: *const std::ffi::c_void, seconds: f64, return_after_source: u8) -> i32;
     }
     let owner: objc2::rc::Retained<Owner> = unsafe { objc2::msg_send![<Owner as objc2::AnyThread>::alloc(), init] };
-    let count = crate::clipimg::promise_on(&NSPasteboard::generalPasteboard(), &owner);
+    let count = crate::clipimg::promise_on(&NSPasteboard::generalPasteboard(), objc2::runtime::ProtocolObject::from_ref(&*owner));
     println!("ready {count}");
     std::io::stdout().flush()?;
     // until something else is copied, or the service is gone (then init is the parent)
-    while !OWNER_CHANGED.load(Ordering::Relaxed) && unsafe { libc::getppid() } != 1 {
+    // (an item's provider is not told at once that something else was copied: the count says it)
+    let pb = NSPasteboard::generalPasteboard();
+    while !OWNER_CHANGED.load(Ordering::Relaxed) && pb.changeCount() == count && unsafe { libc::getppid() } != 1 {
         // SAFETY: the main thread's own run loop: what is due is done.
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 0) };
         std::thread::sleep(Duration::from_millis(50));
@@ -170,7 +179,7 @@ pub fn promise_command() -> anyhow::Result<()> {
 
 /// In the child: the promised picture is read. The service is asked for it (once) and it is
 /// given; a paste waits here for as long as the service waits for the client.
-fn provide(pb: &NSPasteboard, tiff: bool) {
+fn provide(item: &objc2_app_kit::NSPasteboardItem, tiff: bool) {
     use std::io::{Read, Write};
     static FORMS: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
     let mut forms = FORMS.lock().unwrap();
@@ -191,7 +200,7 @@ fn provide(pb: &NSPasteboard, tiff: bool) {
     let Some((png, tiff_data)) = forms.as_ref() else { return };
     let data = if tiff { tiff_data } else { png };
     if !data.is_empty() {
-        crate::clipimg::keep_promise(pb, tiff, data);
+        crate::clipimg::keep_promise(item, tiff, data);
     }
 }
 
@@ -284,6 +293,14 @@ fn pasteboard_string() -> Option<String> {
     Some(s.to_string())
 }
 
+/// The pasteboard emptied for a client's copy, which stays on this Mac: Universal Clipboard
+/// would hand it to the user's other devices, one of them often the very client (an iPhone with
+/// the same Apple ID), which offers it back as its own copy, and again: a loop, and "pasted from
+/// <this Mac>" on the phone each time (user, 2026-11-22). Clears as `clearContents` does.
+pub fn this_mac_only(pb: &NSPasteboard) {
+    pb.prepareForNewContentsWithOptions(objc2_app_kit::NSPasteboardContentsOptions::CurrentHostOnly);
+}
+
 fn change_count() -> isize {
     let _g = pasteboard_lock();
     NSPasteboard::generalPasteboard().changeCount()
@@ -342,7 +359,7 @@ impl Clip {
     fn put(&self, text: &str) {
         let _g = pasteboard_lock();
         let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
+        this_mac_only(&pb);
         if !unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) } {
             warn!("CLIPRDR: NSPasteboard refused the text");
         }

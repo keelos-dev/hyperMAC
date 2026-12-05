@@ -52,11 +52,29 @@ pub const LIMIT: u16 = 0x0007;
 /// (u16, u16) so the client keeps the pointer in the desktop's pixels. May come at any
 /// time; the next frame starts a stream of the new size. Lossless streams stay as they are.
 pub const SIZE: u16 = 0x0008;
+/// FOCUS (kRDPclient 2026-11-21, a phone): u8 on + 3 reserved: tell this client where typing
+/// goes on this Mac (TEXT_FOCUS), so its on-screen keyboard comes and goes with it. Off until
+/// asked; a VM's session says nothing (focus.rs).
+pub const FOCUS: u16 = 0x0009;
 pub const START: u16 = 0x0101;
 pub const FRAME: u16 = 0x0102;
 pub const STOP: u16 = 0x0103;
 /// v2: u32 session, 16-byte one-time token (10 s), u16 port (0 = this connection's port).
 pub const TRANSPORT_OFFER: u16 = 0x0104;
+/// After FOCUS: u8 kind (FocusKind: 1 = a text field has the focus or was clicked into again,
+/// 2 = its caret moved to another line, 0 = the one that had it lost it), 3 reserved, then
+/// i32 x, y, w, h: the caret's line in desktop pixels (0 0 0 0 = not known; h 0 = the line's
+/// height not known). Clients that do not know it skip it; the first ones read the kind
+/// only, as "not 0 = the keyboard up".
+pub const TEXT_FOCUS: u16 = 0x0105;
+
+/// TEXT_FOCUS's kind.
+#[derive(Clone, Copy, Debug)]
+pub enum FocusKind {
+    Left = 0,
+    Entered = 1,
+    Moved = 2,
+}
 
 /// The second connection announces itself with these 8 bytes after TLS (then u32 session,
 /// 16-byte token); the server answers u32 0 (OK) or closes.
@@ -252,6 +270,8 @@ pub struct Video {
     shown: Arc<AtomicU32>,
     /// how many of the desktop's pixels the running stream has, in thousandths (begin())
     share: Arc<AtomicU32>,
+    /// the client's FOCUS: it wants TEXT_FOCUS (focus.rs)
+    focus: Arc<AtomicBool>,
 }
 
 /// An address of the local network: private, link-local or this Mac itself. (A VPN that hands
@@ -375,6 +395,22 @@ impl Video {
 
     fn max_in_flight(s: &State) -> u32 {
         s.caps.as_ref().map_or(2, |c| u32::from(c.max_in_flight.max(1)))
+    }
+
+    /// The client asked to be told where typing goes (FOCUS).
+    pub fn wants_focus(&self) -> bool {
+        self.focus.load(Ordering::Relaxed)
+    }
+
+    /// TEXT_FOCUS: a text field has the focus (or was clicked into again), its caret went to
+    /// another line, or it lost the focus.
+    pub fn text_focus(&self, kind: FocusKind, caret: crate::focus::Caret) {
+        info!(?kind, ?caret, "keelOS::Video: TEXT_FOCUS");
+        let mut body = vec![kind as u8, 0, 0, 0];
+        for v in [caret.x, caret.y, caret.w, caret.h] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        self.send(vec![message(TEXT_FOCUS, &body)]);
     }
 
     /// Hand the channel's messages to the connection (DVC-wrapped through the server event sink).
@@ -639,6 +675,13 @@ impl Video {
                         }
                     }
                     None => warn!(len = b.len(), "keelOS::Video: bad SIZE"),
+                },
+                FOCUS => match b.first() {
+                    Some(&on) => {
+                        info!(on, "keelOS::Video: FOCUS");
+                        self.focus.store(on != 0, Ordering::Relaxed);
+                    }
+                    None => warn!("keelOS::Video: bad FOCUS"),
                 },
                 _ => debug!(ty, len = b.len(), "keelOS::Video: unknown message skipped"),
             }

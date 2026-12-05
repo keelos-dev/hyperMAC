@@ -183,7 +183,7 @@ struct StepsEnd(Steps);
 /// This process's stacks, by the system's `sample`, into <state>/logs/capture-stall-<time>.txt:
 /// what a person would run by hand, done while the call is still stuck.
 fn sample_self(step: &str) {
-    let dir = crate::vms::root().join("logs");
+    let dir = crate::state_root().join("logs");
     let _ = std::fs::create_dir_all(&dir);
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let file = dir.join(format!("capture-stall-{secs}.txt"));
@@ -231,15 +231,23 @@ fn run(
     let _end = StepsEnd(steps.clone());
     // The SCDisplay for this capture, fetched here so the Retained object can be moved
     // to this thread in one piece.
-    let display: Retained<SCDisplay> = steps.step("shareable content", || with_content(move |c| {
-        let displays = unsafe { c.displays() };
-        let d = displays
-            .iter()
-            .find(|d| unsafe { d.displayID() } == screen.id)
-            .context("display gone")?;
-        Ok(SendCell(d))
-    }))
-    .map(|c| c.0)?;
+    // (A display that has just come, vdisplay.rs, is not in ScreenCaptureKit's list at once:
+    // asked again for two seconds before it counts as gone.)
+    let mut tries = 0;
+    let display: Retained<SCDisplay> = loop {
+        let found = steps.step("shareable content", || with_content(move |c| {
+            let displays = unsafe { c.displays() };
+            Ok(displays.iter().find(|d| unsafe { d.displayID() } == screen.id).map(SendCell))
+        }))?;
+        match found {
+            Some(c) => break c.0,
+            None if tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            None => bail!("display gone"),
+        }
+    };
 
     let filter = steps.step("content filter", || unsafe {
         SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new())
@@ -618,7 +626,7 @@ mod step_tests {
     #[test]
     #[ignore]
     fn stalled_step_is_said_and_sampled() {
-        let dir = crate::vms::root().join("logs");
+        let dir = crate::state_root().join("logs");
         let before: std::collections::HashSet<_> =
             std::fs::read_dir(&dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect()).unwrap_or_default();
         let steps = Steps::new();

@@ -125,7 +125,7 @@ sh build.sh                      # vendor IronRDP（pin + patch）并 cargo buil
 `keelos-dev/hyperMAC`（MIT，`vm/bhyve` 是 BSD-2-Clause；不带开发历史，`.gitattributes` 里 export-ignore 的开发记录不放；
 公开仓库的 README 是 `README.public.md`，这份 README 在那边是 `docs/DEVELOPING.md`）。别人的 pull request 在公开仓库合并后，
 马上搬进这里并把它的提交号记进 `tools/public-imported.txt`，否则下次导出会被拒绝。编译好的 dmg 发在公开仓库 [keelos-dev/hyperMAC](https://github.com/keelos-dev/hyperMAC) 的 Releases 里。
-不上 App Store、不做 Homebrew；更新只在用户点 app 里的「检查更新…」时做（`src/update.rs`，照 kRDPclient：
+不上 App Store、不做 Homebrew；更新只在用户点 app 里的「检查更新…」时做（`macrdp/src/update.rs`，照 kRDPclient：
 看 hyperMAC 最新的 release，dmg 按 GitHub 给的 SHA-256 校验，新 app 要是本团队的
 `dev.keelos.hypermac` 签名且 Gatekeeper 接受，替换 `/Applications` 里的 app、重启服务和窗口）。
 
@@ -172,14 +172,14 @@ Mac 上从 release 页**下载**（带隔离属性，才是用户的真实路径
 → kRDPclient 有画面、声音、键鼠、剪贴板。Developer ID 签名和开发签名的 TCC 授权不通用，
 换签名后两项授权要重给。验证要停现役服务时先跟用户说（他要换 TigerVNC 进来）。
 
-**app 的行为**（`src/ui.rs` 窗口，`src/gui.rs` 检查和小对话框）：可执行文件在 `.app` 里、又没带参数
+**app 的行为**（`macrdp/src/ui.rs` 窗口，`macrdp/src/gui.rs` 检查和小对话框）：可执行文件在 `.app` 里、又没带参数
 （= 双击）时开一个「系统设置」风格的窗口（分组卡片、NSSwitch 开关、SF Symbols 图标）；被 launchd
 拉起的服务本体总带 `--state`，不弹任何东西，**也不能碰任何会向 LaunchServices 登记的 AppKit**
-（见 `src/cursor.rs` 的 `bitmap`：服务一登记，系统就把它当成「正在运行的 hyperMAC」，双击打不开窗口）。
-- **菜单栏图标**（`src/menubar.rs`）：`hypermac menu`，第二个 LaunchAgent `dev.keelos.hypermac.menu`
+（见 `macrdp/src/cursor.rs` 的 `bitmap`：服务一登记，系统就把它当成「正在运行的 hyperMAC」，双击打不开窗口）。
+- **菜单栏图标**（`macrdp/src/menubar.rs`）：`hypermac menu`，第二个 LaunchAgent `dev.keelos.hypermac.menu`
   （装自启时一起装，卸载时一起卸）。它是 app 唯一常驻的界面进程：设置窗口在它里面开，没有 Dock 图标；
   双击 hyperMAC.app 由系统转成对它的 reopen，开窗口。图标：等待连接 / 已暂停 / 服务没在跑；有人连着时
-  隐藏，让位给 macOS 自己的紫色录屏指示器（它的「停止共享」= 断开所有连接，`src/capture.rs` 的 SCStreamDelegate）。
+  隐藏，让位给 macOS 自己的紫色录屏指示器（它的「停止共享」= 断开所有连接，`macrdp/src/capture.rs` 的 SCStreamDelegate）。
   菜单：打开 hyperMAC…、断开当前连接（给服务发 SIGUSR1，`RpcInitiatedDisconnect`，kRDPclient 不自动重连）、
   暂停 / 恢复远程（`settings.json` 的 `paused`：服务拒绝新连接，已连着的不断；有连接时先确认）。
   状态来自 `<state>/service.json`（pid）和 `status.json`（连接数，服务每次变化时写），每秒读一次。
@@ -199,7 +199,7 @@ Mac 上从 release 页**下载**（带隔离属性，才是用户的真实路径
 - `install` 在 `.app` 里时不拷贝，LaunchAgent 直接指向 app 里的可执行文件（授权列表里显示
   hyperMAC.app）；开发构建照旧拷到 `bin/hypermac`。
 
-**账号**（`src/account.rs`，用户 2026-11-09："就是用户自己的密码"）：登录用的是这台 Mac 的账号和
+**账号**（`macrdp/src/account.rs`，用户 2026-11-09："就是用户自己的密码"）：登录用的是这台 Mac 的账号和
 登录密码，不另设密码。系统不给密码（只有 root 能读的加盐哈希），但能核对输入的密码：TLS / web
 登录每次用 OpenDirectory `verifyPassword` 现核，Mac 改了密码立刻生效。mstsc 的 NLA 只能用
 密码的 NT 哈希，macOS 不存，所以 app 设置时让用户输一次登录密码（系统核对后）只存 NT 哈希；

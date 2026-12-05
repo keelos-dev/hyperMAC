@@ -25,18 +25,16 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSEdgeInsets, NSNotification, NSObject, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
-use crate::gui::{self, ns, t, zh};
-
-mod vmui;
+use crate::gui::{self, ns, pick, t};
 
 const WIDTH: f64 = 540.0;
 /// The main page: two columns of this width (user 2026-11-10: one column was too tall for a
 /// MacBook Air's screen), 20 between them and at the sides.
 const COLUMN: f64 = 470.0;
-const MAIN_WIDTH: f64 = COLUMN * 2.0 + 60.0;
+pub const MAIN_WIDTH: f64 = COLUMN * 2.0 + 60.0;
 
 /// What `same_width` leaves out of a stack's width for its own side insets.
-fn insets(root: &NSStackView) -> f64 {
+pub fn insets(root: &NSStackView) -> f64 {
     let e = root.edgeInsets();
     e.left + e.right
 }
@@ -52,11 +50,12 @@ pub enum Page {
     Tokens,
 }
 
-/// The main page's two tabs (user 2026-11-10): this Mac's settings, and the virtual machines.
+/// The main page's two tabs (user 2026-11-10): this Mac's settings, and the extension's
+/// (ext.rs; hyperMAC: the virtual machines). Without an extension there are no tabs.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
     Host,
-    Vms,
+    Other,
 }
 
 struct Ui {
@@ -78,20 +77,15 @@ struct Ui {
     /// the About row's status line, updated in place while downloading
     upd_label: Option<Retained<NSTextField>>,
     tab: Tab,
-    /// what was just asked of a VM (vmui.rs): its row says "Starting…", "Shutting down…" and so
-    /// on until the VM is there
-    pending: Vec<(String, vmui::Op, std::time::Instant)>,
-    /// New Virtual Machine's steps (vmui.rs), while open
-    wizard: Option<vmui::Wizard>,
-    /// the wizard is a window of its own, with its own action list: the main window re-renders
-    /// (and renumbers its actions) behind it
-    wizard_actions: Vec<Rc<dyn Fn()>>,
-    /// controls bound now belong to the wizard's window (vmui::render_wizard)
-    binding_wizard: bool,
+    /// a window of the extension's own (`own_window`; hyperMAC: New Virtual Machine) has its
+    /// own action list: the main window re-renders (and renumbers its actions) behind it
+    own_actions: Vec<Rc<dyn Fn()>>,
+    /// controls bound now belong to that window (`own_bind`)
+    binding_own: bool,
 }
 
-/// tags from here on index Ui.wizard_actions
-const WIZARD_TAG: isize = 1 << 20;
+/// tags from here on index Ui.own_actions
+const OWN_TAG: isize = 1 << 20;
 
 #[derive(Clone)]
 enum Upd {
@@ -144,7 +138,7 @@ define_class!(
             }
             if gui::confirm_uninstall(mtm()) {
                 if let Err(e) = crate::uninstall() {
-                    gui::error(mtm(), t("卸载失败", "Uninstall failed"), &format!("{e:#}"));
+                    gui::error(mtm(), t("卸载失败", "Uninstall failed", "アンインストールできませんでした"), &format!("{e:#}"));
                 }
             }
             render();
@@ -155,7 +149,7 @@ define_class!(
             let tag = sender.tag();
             let action = UI.with(|u| {
                 u.borrow().as_ref().and_then(|u| {
-                    if tag >= WIZARD_TAG { u.wizard_actions.get((tag - WIZARD_TAG) as usize).cloned() } else { u.actions.get(tag as usize).cloned() }
+                    if tag >= OWN_TAG { u.own_actions.get((tag - OWN_TAG) as usize).cloned() } else { u.actions.get(tag as usize).cloned() }
                 })
             });
             if let Some(a) = action {
@@ -165,8 +159,10 @@ define_class!(
 
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &AnyObject) {
-            // (the wizard's window is its own: looked at whatever the main window shows)
-            vmui::wizard_tick();
+            // (the extension's windows are its own: looked at whatever the main window shows)
+            if let Some(e) = crate::ext::get() {
+                e.tick();
+            }
             // the menu bar process keeps the closed window: nothing to keep fresh then
             if !UI.with(|u| u.borrow().as_ref().is_some_and(|u| u.window.isVisible())) {
                 return;
@@ -186,21 +182,25 @@ define_class!(
     unsafe impl NSWindowDelegate for Target {
         #[unsafe(method(windowWillClose:))]
         fn will_close(&self, n: &NSNotification) {
-            // the New Virtual Machine window (vmui.rs): only the wizard ends
+            // a window of the extension's (`own_window`): only that ends
             let closing = n.object().map(|o| Retained::as_ptr(&o) as usize);
             let main = UI.with(|u| u.borrow().as_ref().map(|u| Retained::as_ptr(&u.window) as usize));
             if closing != main {
-                vmui::wizard_closed();
+                if let Some(e) = crate::ext::get() {
+                    e.window_closed();
+                }
                 return;
             }
             // in the menu bar process the window just closes; the menu bar icon stays and
-            // the Dock icon goes (with the wizard, if that is still open)
+            // the Dock icon goes (with the extension's windows, if one is still open)
             let app = NSApplication::sharedApplication(self.mtm());
             if !crate::menubar::is_menu_process() {
                 app.terminate(None);
                 return;
             }
-            vmui::close_wizard();
+            if let Some(e) = crate::ext::get() {
+                e.close_windows();
+            }
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         }
     }
@@ -217,11 +217,11 @@ fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
     UI.with(|u| f(u.borrow_mut().as_mut().expect("ui")))
 }
 
-fn mtm() -> MainThreadMarker {
+pub fn mtm() -> MainThreadMarker {
     MainThreadMarker::new().expect("main thread")
 }
 
-fn state() -> PathBuf {
+pub fn state() -> PathBuf {
     with(|u| u.state.clone())
 }
 
@@ -230,27 +230,13 @@ fn go(page: Page) {
     render();
 }
 
-/// Can this Mac run virtual machines? Not when it is one itself (hyperMAC installed in a macOS
-/// guest so that the guest serves its own desktop): there it is the RDP server only. Asked of
-/// the system: `kern.hv_vmm_present` (1 inside a virtual machine) and `kern.hv_support` (0 where
-/// neither Virtualization.framework nor Hypervisor.framework works). Not known = yes.
-/// (Should macOS guests ever get nested virtualization, hv_support alone is the test.)
-fn can_virtualize() -> bool {
-    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    fn sysctl(name: &std::ffi::CStr) -> Option<libc::c_int> {
-        let (mut v, mut len): (libc::c_int, libc::size_t) = (0, std::mem::size_of::<libc::c_int>());
-        let r = unsafe { libc::sysctlbyname(name.as_ptr(), (&mut v as *mut libc::c_int).cast(), &mut len, std::ptr::null_mut(), 0) };
-        (r == 0).then_some(v)
-    }
-    *CAN.get_or_init(|| sysctl(c"kern.hv_support") != Some(0) && sysctl(c"kern.hv_vmm_present") != Some(1))
-}
-
 /// Everything the main / permissions pages show that can change behind our back.
 fn snapshot() -> String {
-    if with(|u| u.page == Page::Main && u.tab == Tab::Vms) {
+    if with(|u| u.page == Page::Main && u.tab == Tab::Other) {
         // plus what the shared header shows (service status, paused)
         let paused = crate::settings::get(&state(), "paused", false);
-        return format!("{}{:?}{paused}", vmui::snapshot(), gui::service_pid());
+        let tab = crate::ext::get().map(|e| e.tab_snapshot()).unwrap_or_default();
+        return format!("{tab}{:?}{paused}", gui::service_pid());
     }
     let st = state();
     let creds = crate::account::read(&st).unwrap_or_default();
@@ -327,10 +313,8 @@ pub fn show(mtm: MainThreadMarker, state: PathBuf, page: Page) {
             upd: Upd::Idle,
             upd_label: None,
             tab: Tab::Host,
-            pending: Vec::new(),
-            wizard: None,
-            wizard_actions: Vec::new(),
-            binding_wizard: false,
+            own_actions: Vec::new(),
+            binding_own: false,
         })
     });
     render();
@@ -379,26 +363,26 @@ fn main_menu(mtm: MainThreadMarker, target: &Target) -> Retained<NSMenu> {
     about.setTitle(&ns(&format!("hyperMAC {}", gui::version())));
     about.setEnabled(false);
     app_menu.addItem(&about);
-    app_menu.addItem(&ours(t("检查更新…", "Check for Updates…"), sel!(menuUpdate:)));
+    app_menu.addItem(&ours(t("检查更新…", "Check for Updates…", "アップデートを確認…"), sel!(menuUpdate:)));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&ours(t("下载 kRDPclient", "Get kRDPclient"), sel!(menuClient:)));
+    app_menu.addItem(&ours(t("下载 kRDPclient", "Get kRDPclient", "kRDPclient を入手"), sel!(menuClient:)));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&ours(t("重启服务", "Restart Service"), sel!(menuRestart:)));
-    app_menu.addItem(&ours(t("卸载…", "Uninstall…"), sel!(menuUninstall:)));
+    app_menu.addItem(&ours(t("重启服务", "Restart Service", "サービスを再起動"), sel!(menuRestart:)));
+    app_menu.addItem(&ours(t("卸载…", "Uninstall…", "アンインストール…"), sel!(menuUninstall:)));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     // ⌘Q: in the menu bar process it closes the window (the icon stays; Pause is in its menu)
     if crate::menubar::is_menu_process() {
-        app_menu.addItem(&item(t("关闭窗口", "Close Window"), sel!(performClose:), "q"));
+        app_menu.addItem(&item(t("关闭窗口", "Close Window", "ウインドウを閉じる"), sel!(performClose:), "q"));
     } else {
-        app_menu.addItem(&item(t("退出 hyperMAC", "Quit hyperMAC"), sel!(terminate:), "q"));
+        app_menu.addItem(&item(t("退出 hyperMAC", "Quit hyperMAC", "hyperMAC を終了"), sel!(terminate:), "q"));
     }
-    let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(t("编辑", "Edit")));
-    edit.addItem(&item(t("剪切", "Cut"), sel!(cut:), "x"));
-    edit.addItem(&item(t("拷贝", "Copy"), sel!(copy:), "c"));
-    edit.addItem(&item(t("粘贴", "Paste"), sel!(paste:), "v"));
-    edit.addItem(&item(t("全选", "Select All"), sel!(selectAll:), "a"));
-    let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(t("窗口", "Window")));
-    window_menu.addItem(&item(t("关闭", "Close"), sel!(performClose:), "w"));
+    let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(t("编辑", "Edit", "編集")));
+    edit.addItem(&item(t("剪切", "Cut", "カット"), sel!(cut:), "x"));
+    edit.addItem(&item(t("拷贝", "Copy", "コピー"), sel!(copy:), "c"));
+    edit.addItem(&item(t("粘贴", "Paste", "ペースト"), sel!(paste:), "v"));
+    edit.addItem(&item(t("全选", "Select All", "すべてを選択"), sel!(selectAll:), "a"));
+    let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(t("窗口", "Window", "ウインドウ")));
+    window_menu.addItem(&item(t("关闭", "Close", "閉じる"), sel!(performClose:), "w"));
     for sub in [app_menu, edit, window_menu] {
         let holder = NSMenuItem::new(mtm);
         holder.setSubmenu(Some(&sub));
@@ -410,11 +394,11 @@ fn main_menu(mtm: MainThreadMarker, target: &Target) -> Retained<NSMenu> {
 // ---- building blocks ----------------------------------------------------------------------
 
 /// An action for a control: its tag indexes this render's action list.
-fn bind(control: &NSControl, action: impl Fn() + 'static) {
+pub fn bind(control: &NSControl, action: impl Fn() + 'static) {
     with(|u| {
-        if u.binding_wizard {
-            u.wizard_actions.push(Rc::new(action));
-            control.setTag(WIZARD_TAG + (u.wizard_actions.len() - 1) as isize);
+        if u.binding_own {
+            u.own_actions.push(Rc::new(action));
+            control.setTag(OWN_TAG + (u.own_actions.len() - 1) as isize);
         } else {
             u.actions.push(Rc::new(action));
             control.setTag((u.actions.len() - 1) as isize);
@@ -426,19 +410,41 @@ fn bind(control: &NSControl, action: impl Fn() + 'static) {
     });
 }
 
+/// A window of the extension's own, beside the main one: its controls act through the same
+/// target (`own_bind`), and its closing is told to the extension (`Extension::window_closed`).
+pub fn own_window(window: &NSWindow) {
+    with(|u| window.setDelegate(Some(ProtocolObject::from_ref(&*u.target))));
+}
+
+/// Build that window's content in `f`: the controls bound meanwhile go to its own action list
+/// (which starts empty), not to the main window's.
+pub fn own_bind(f: impl FnOnce()) {
+    with(|u| {
+        u.own_actions.clear();
+        u.binding_own = true;
+    });
+    f();
+    with(|u| u.binding_own = false);
+}
+
+/// That window is gone: so are its actions.
+pub fn own_clear() {
+    with(|u| u.own_actions.clear());
+}
+
 /// Any view as a plain NSView (retained).
-fn as_view(v: &NSView) -> Retained<NSView> {
+pub fn as_view(v: &NSView) -> Retained<NSView> {
     v.retain()
 }
 
-fn label(text: &str, size: f64, weight: f64, color: &NSColor) -> Retained<NSTextField> {
+pub fn label(text: &str, size: f64, weight: f64, color: &NSColor) -> Retained<NSTextField> {
     let l = NSTextField::labelWithString(&ns(text), mtm());
     l.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
     l.setTextColor(Some(color));
     l
 }
 
-fn wrapping(text: &str, size: f64, color: &NSColor, width: f64) -> Retained<NSTextField> {
+pub fn wrapping(text: &str, size: f64, color: &NSColor, width: f64) -> Retained<NSTextField> {
     let l = NSTextField::wrappingLabelWithString(&ns(text), mtm());
     l.setFont(Some(&NSFont::systemFontOfSize(size)));
     l.setTextColor(Some(color));
@@ -447,24 +453,24 @@ fn wrapping(text: &str, size: f64, color: &NSColor, width: f64) -> Retained<NSTe
     l
 }
 
-fn fixed_size(v: &NSView, w: f64, h: f64) {
+pub fn fixed_size(v: &NSView, w: f64, h: f64) {
     v.setTranslatesAutoresizingMaskIntoConstraints(false);
     v.widthAnchor().constraintEqualToConstant(w).setActive(true);
     v.heightAnchor().constraintEqualToConstant(h).setActive(true);
 }
 
-fn same_width(v: &NSView, of: &NSView, minus: f64) {
+pub fn same_width(v: &NSView, of: &NSView, minus: f64) {
     v.setTranslatesAutoresizingMaskIntoConstraints(false);
     v.widthAnchor().constraintEqualToAnchor_constant(&of.widthAnchor(), -minus).setActive(true);
 }
 
 /// An SF Symbol, or one of the systems' own marks ("os.windows", "os.linux", "os.freebsd":
 /// SF Symbols has Apple's only). Those are assets/os/*.svg, drawn in the tint like a symbol.
-fn symbol(name: &str, size: f64) -> Option<Retained<NSImage>> {
+pub fn symbol(name: &str, size: f64) -> Option<Retained<NSImage>> {
     let svg: Option<&'static [u8]> = match name {
-        "os.windows" => Some(include_bytes!("../assets/os/windows.svg")),
-        "os.linux" => Some(include_bytes!("../assets/os/linux.svg")),
-        "os.freebsd" => Some(include_bytes!("../assets/os/freebsd.svg")),
+        "os.windows" => Some(include_bytes!("../../assets/os/windows.svg")),
+        "os.linux" => Some(include_bytes!("../../assets/os/linux.svg")),
+        "os.freebsd" => Some(include_bytes!("../../assets/os/freebsd.svg")),
         _ => None,
     };
     if let Some(svg) = svg {
@@ -498,7 +504,7 @@ fn tile(name: &str, color: &NSColor) -> Retained<NSView> {
     b.into_super()
 }
 
-fn hstack(views: &[&NSView], spacing: f64) -> Retained<NSStackView> {
+pub fn hstack(views: &[&NSView], spacing: f64) -> Retained<NSStackView> {
     let s = NSStackView::new(mtm());
     s.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
     s.setAlignment(NSLayoutAttribute::CenterY);
@@ -509,7 +515,7 @@ fn hstack(views: &[&NSView], spacing: f64) -> Retained<NSStackView> {
     s
 }
 
-fn vstack(views: &[&NSView], spacing: f64) -> Retained<NSStackView> {
+pub fn vstack(views: &[&NSView], spacing: f64) -> Retained<NSStackView> {
     let s = NSStackView::new(mtm());
     s.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
     s.setAlignment(NSLayoutAttribute::Leading);
@@ -520,14 +526,14 @@ fn vstack(views: &[&NSView], spacing: f64) -> Retained<NSStackView> {
     s
 }
 
-fn spacer() -> Retained<NSView> {
+pub fn spacer() -> Retained<NSView> {
     let v = NSView::new(mtm());
     v.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
     v
 }
 
 /// One row: icon tile, title (+ subtitle), the control at the right.
-fn row(icon: Option<(&str, Retained<NSColor>)>, title: &str, subtitle: Option<&str>, accessory: Option<&NSView>) -> Retained<NSView> {
+pub fn row(icon: Option<(&str, Retained<NSColor>)>, title: &str, subtitle: Option<&str>, accessory: Option<&NSView>) -> Retained<NSView> {
     let title_l = label(title, 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
     let texts = vstack(&[&title_l], 2.0);
     if let Some(s) = subtitle {
@@ -583,7 +589,7 @@ fn card(rows: &[Retained<NSView>]) -> Retained<NSView> {
 }
 
 /// A section: a small heading over a card (and an optional footnote under it).
-fn section(root: &NSStackView, heading: &str, rows: &[Retained<NSView>], footnote: Option<&str>) {
+pub fn section(root: &NSStackView, heading: &str, rows: &[Retained<NSView>], footnote: Option<&str>) {
     let h = label(heading, 12.0, unsafe { NSFontWeightSemibold }, &NSColor::secondaryLabelColor());
     let c = card(rows);
     let s = vstack(&[&h, &c], 5.0);
@@ -597,20 +603,20 @@ fn section(root: &NSStackView, heading: &str, rows: &[Retained<NSView>], footnot
     same_width(&c, &s, 0.0);
 }
 
-fn button(title: &str, action: impl Fn() + 'static) -> Retained<NSButton> {
+pub fn button(title: &str, action: impl Fn() + 'static) -> Retained<NSButton> {
     let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(title), None, None, mtm()) };
     b.setBezelStyle(NSBezelStyle::Push);
     bind(&b, action);
     b
 }
 
-fn primary(title: &str, action: impl Fn() + 'static) -> Retained<NSButton> {
+pub fn primary(title: &str, action: impl Fn() + 'static) -> Retained<NSButton> {
     let b = button(title, action);
     b.setKeyEquivalent(&ns("\r"));
     b
 }
 
-fn switch(on: bool, action: impl Fn(bool) + 'static) -> Retained<NSSwitch> {
+pub fn switch(on: bool, action: impl Fn(bool) + 'static) -> Retained<NSSwitch> {
     let s = NSSwitch::new(mtm());
     s.setState(if on { 1 } else { 0 });
     let me = s.clone();
@@ -625,17 +631,17 @@ fn check(ok: bool, fix: impl Fn() + 'static) -> Retained<NSView> {
             iv.setContentTintColor(Some(&NSColor::systemGreenColor()));
             iv
         });
-        let l = label(t("已允许", "Allowed"), 12.0, unsafe { NSFontWeightMedium }, &NSColor::systemGreenColor());
+        let l = label(t("已允许", "Allowed", "許可済み"), 12.0, unsafe { NSFontWeightMedium }, &NSColor::systemGreenColor());
         match mark {
             Some(m) => as_view(&hstack(&[&m, &l], 4.0)),
             None => as_view(&l),
         }
     } else {
-        as_view(&button(t("去设置…", "Open Settings…"), fix))
+        as_view(&button(t("去设置…", "Open Settings…", "設定を開く…"), fix))
     }
 }
 
-fn copy(text: String) {
+pub fn copy(text: String) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
     unsafe { pb.setString_forType(&ns(&text), NSPasteboardTypeString) };
@@ -671,7 +677,7 @@ fn paragraph(root: &NSStackView, text: &str) {
     same_width(&p, root, insets(root));
 }
 
-fn buttons_right(root: &NSStackView, left: Option<Retained<NSView>>, buttons: &[Retained<NSButton>]) {
+pub fn buttons_right(root: &NSStackView, left: Option<Retained<NSView>>, buttons: &[Retained<NSButton>]) {
     let mut views: Vec<Retained<NSView>> = Vec::new();
     if let Some(l) = left {
         views.push(l);
@@ -689,7 +695,7 @@ fn buttons_right(root: &NSStackView, left: Option<Retained<NSView>>, buttons: &[
 // ---- pages --------------------------------------------------------------------------------
 
 /// `root` as the window's content, `width` wide and as high as it needs.
-fn set_content(window: &NSWindow, root: &NSStackView, width: f64) {
+pub fn set_content(window: &NSWindow, root: &NSStackView, width: f64) {
     root.setTranslatesAutoresizingMaskIntoConstraints(false);
     root.widthAnchor().constraintEqualToConstant(width).setActive(true);
     // keep the window's top edge where it is while its height follows the content
@@ -727,28 +733,10 @@ pub fn render() {
             tabs(&root);
             match with(|u| u.tab) {
                 Tab::Host => page_main(&root),
-                Tab::Vms if can_virtualize() => vmui::page(&root, MAIN_WIDTH),
-                // a Mac that is itself a virtual machine has no hypervisor to offer: the tab
-                // says so (user 2026-11-11: keep the tab, say why it is empty)
-                Tab::Vms => {
-                    let card = vstack(&[], 8.0);
-                    card.setEdgeInsets(NSEdgeInsets { top: 28.0, left: 0.0, bottom: 28.0, right: 0.0 });
-                    card.addArrangedSubview(&label(
-                        t("这台 Mac 本身是一台虚拟机", "This Mac is itself a virtual machine"),
-                        15.0,
-                        unsafe { NSFontWeightSemibold },
-                        &NSColor::labelColor(),
-                    ));
-                    card.addArrangedSubview(&wrapping(
-                        t(
-                            "虚拟机里不能再运行虚拟机，所以这里的功能不可用。hyperMAC 在这台机器上只做远程桌面：别的电脑可以连它的桌面，设置在「主机」页。",
-                            "A virtual machine cannot run virtual machines, so this part is not available here. On this machine hyperMAC is the remote desktop only: other computers can connect to its desktop; the settings are on the Host tab.",
-                        ),
-                        13.0,
-                        &NSColor::secondaryLabelColor(),
-                        MAIN_WIDTH - 40.0,
-                    ));
-                    root.addArrangedSubview(&card);
+                Tab::Other => {
+                    if let Some(e) = crate::ext::get() {
+                        e.tab_page(&root, MAIN_WIDTH);
+                    }
                 }
             }
         }
@@ -766,9 +754,10 @@ pub fn render() {
     }
 }
 
-/// The Host | Virtual Machines switch at the top of the main page.
+/// The Host | (the extension's tab) switch at the top of the main page; nothing without one.
 fn tabs(root: &NSStackView) {
-    let labels = [ns(t("主机", "Host")), ns(t("虚拟机", "Virtual Machines"))];
+    let Some(other) = crate::ext::get().and_then(|e| e.tab()) else { return };
+    let labels = [ns(t("主机", "Host", "ホスト")), ns(other)];
     let refs: Vec<&NSString> = labels.iter().map(|l| &**l).collect();
     let seg = unsafe { NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
         &objc2_foundation::NSArray::from_slice(&refs),
@@ -778,11 +767,11 @@ fn tabs(root: &NSStackView) {
         mtm(),
     ) };
     seg.setSegmentStyle(NSSegmentStyle::Automatic);
-    seg.setSelectedSegment(if with(|u| u.tab) == Tab::Vms { 1 } else { 0 });
+    seg.setSelectedSegment(if with(|u| u.tab) == Tab::Other { 1 } else { 0 });
     let weak = objc2::rc::Weak::from_retained(&seg);
     bind(&seg, move || {
         let Some(seg) = weak.load() else { return };
-        let tab = if seg.selectedSegment() == 1 { Tab::Vms } else { Tab::Host };
+        let tab = if seg.selectedSegment() == 1 { Tab::Other } else { Tab::Host };
         if with(|u| std::mem::replace(&mut u.tab, tab)) != tab {
             render();
         }
@@ -805,21 +794,21 @@ fn page_not_in_applications(root: &NSStackView) {
     let installed = std::path::Path::new("/Applications/hyperMAC.app").exists();
     let this = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| crate::app_bundle(&e));
     if let (true, Some(this)) = (installed, this) {
-        header(root, t("更新已安装的 hyperMAC", "Update the installed hyperMAC"), None);
+        header(root, t("更新已安装的 hyperMAC", "Update the installed hyperMAC", "インストール済みの hyperMAC をアップデート"), None);
         paragraph(
             root,
-            &if zh() {
-                format!("「应用程序」里已经有一份 hyperMAC。点「更新」用这一份（{}）替换它，然后重启服务和菜单栏图标；正在运行的虚拟机不受影响，正在连着的远程会话会断开几秒。", gui::version())
-            } else {
-                format!("There is a hyperMAC in Applications already. Update replaces it with this copy ({}) and restarts the service and the menu bar icon; virtual machines that are running go on, a remote session in progress drops for a few seconds.", gui::version())
-            },
+            &pick(
+                format!("「应用程序」里已经有一份 hyperMAC。点「更新」用这一份（{}）替换它，然后重启服务和菜单栏图标；正在运行的虚拟机不受影响，正在连着的远程会话会断开几秒。", gui::version()),
+                format!("There is a hyperMAC in Applications already. Update replaces it with this copy ({}) and restarts the service and the menu bar icon; virtual machines that are running go on, a remote session in progress drops for a few seconds.", gui::version()),
+                format!("「アプリケーション」にはすでに hyperMAC があります。「アップデート」をクリックすると、このコピー（{}）で置き換えて、サービスとメニューバーのアイコンを再起動します。実行中の仮想マシンには影響せず、接続中のリモートセッションは数秒切断されます。", gui::version()),
+            ),
         );
         buttons_right(
             root,
             None,
             &[
-                button(t("退出", "Quit"), quit),
-                primary(t("更新", "Update"), move || match crate::update::install_from(&this) {
+                button(t("退出", "Quit", "終了"), quit),
+                primary(t("更新", "Update", "アップデート"), move || match crate::update::install_from(&this) {
                     Ok(app) => {
                         // the service and the menu bar icon start again on the new files; the
                         // icon's process opens the window. Never set up: just open the new app.
@@ -831,55 +820,58 @@ fn page_not_in_applications(root: &NSStackView) {
                         }
                         NSApplication::sharedApplication(mtm()).terminate(None);
                     }
-                    Err(e) => gui::error(mtm(), t("没能更新", "The update failed"), &format!("{e:#}")),
+                    Err(e) => gui::error(mtm(), t("没能更新", "The update failed", "アップデートできませんでした"), &format!("{e:#}")),
                 }),
             ],
         );
         return;
     }
-    header(root, t("先把 hyperMAC 拖进「应用程序」", "Move hyperMAC to Applications first"), None);
+    header(root, t("先把 hyperMAC 拖进「应用程序」", "Move hyperMAC to Applications first", "先に hyperMAC を「アプリケーション」に移動してください"), None);
     paragraph(
         root,
         t(
             "hyperMAC 要从「应用程序」文件夹里运行，开机自启才能一直找到它。请把 hyperMAC 拖进「应用程序」（dmg 窗口里的箭头指的就是那里），然后从那里打开。",
             "hyperMAC has to run from the Applications folder so that the login item always finds it. Drag hyperMAC into Applications (where the arrow in the dmg window points), then open it from there.",
+            "ログイン時の自動起動がいつでも見つけられるよう、hyperMAC は「アプリケーション」フォルダから実行する必要があります。hyperMAC を「アプリケーション」にドラッグして（dmg ウインドウの矢印の先です）、そこから開いてください。",
         ),
     );
     buttons_right(
         root,
         None,
         &[
-            button(t("退出", "Quit"), quit),
-            primary(t("打开「应用程序」", "Open Applications"), || gui::open("/Applications")),
+            button(t("退出", "Quit", "終了"), quit),
+            primary(t("打开「应用程序」", "Open Applications", "「アプリケーション」を開く"), || gui::open("/Applications")),
         ],
     );
 }
 
 fn page_welcome(root: &NSStackView) {
     let user = crate::account::mac_user();
-    header(root, t("欢迎使用 hyperMAC", "Welcome to hyperMAC"), None);
+    header(root, t("欢迎使用 hyperMAC", "Welcome to hyperMAC", "hyperMAC へようこそ"), None);
     paragraph(
         root,
         t(
             "从别的电脑连进这台 Mac 的桌面。登录用的就是这台 Mac 的账号和登录密码，不用另记密码。",
             "Reach this Mac's desktop from another computer. You log in with this Mac's own account and login password; there is nothing new to remember.",
+            "ほかのコンピュータからこのMacのデスクトップに接続します。ログインにはこのMac自身のアカウントとログインパスワードを使うので、新しく覚えるものはありません。",
         ),
     );
     let field = NSSecureTextField::initWithFrame(
         NSSecureTextField::alloc(mtm()),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(220.0, 24.0)),
     );
-    field.setPlaceholderString(Some(&ns(t("登录密码", "Login password"))));
+    field.setPlaceholderString(Some(&ns(t("登录密码", "Login password", "ログインパスワード"))));
     fixed_size(&field, 220.0, 24.0);
     bind(&field, welcome_continue);
-    let subtitle = t("请输入这台 Mac 的登录密码", "Type this Mac's login password");
+    let subtitle = t("请输入这台 Mac 的登录密码", "Type this Mac's login password", "このMacのログインパスワードを入力");
     section(
         root,
-        t("账号", "ACCOUNT"),
+        t("账号", "ACCOUNT", "アカウント"),
         &[row(Some(("person.fill", NSColor::systemBlueColor())), &user, Some(subtitle), Some(&field))],
         Some(t(
             "系统会核对这个密码。hyperMAC 不保存密码本身，只存 mstsc 登录要用的一个哈希；你以后改了 Mac 密码，旧密码立刻就不能再登录。",
             "The system checks the password. hyperMAC does not keep it, only a hash that mstsc's login needs; once you change the Mac password, the old one no longer logs in.",
+            "パスワードはシステムが確認します。hyperMAC はパスワード自体を保存せず、mstsc のログインに必要なハッシュだけを保存します。Macのパスワードを変更すると、古いパスワードではすぐにログインできなくなります。",
         )),
     );
     let note = with(|u| {
@@ -892,8 +884,8 @@ fn page_welcome(root: &NSStackView) {
         root,
         left,
         &[
-            button(t("取消", "Cancel"), quit),
-            primary(t("继续", "Continue"), welcome_continue),
+            button(t("取消", "Cancel", "キャンセル"), quit),
+            primary(t("继续", "Continue", "続ける"), welcome_continue),
         ],
     );
 }
@@ -903,13 +895,13 @@ fn welcome_continue() {
     let pw = field.stringValue().to_string();
     let user = crate::account::mac_user();
     let note = if pw.is_empty() {
-        t("请输入密码（Mac 没设登录密码的话，先在「用户与群组」里设一个）", "Type the password (no login password on this Mac? set one in Users & Groups first)")
+        t("请输入密码（Mac 没设登录密码的话，先在「用户与群组」里设一个）", "Type the password (no login password on this Mac? set one in Users & Groups first)", "パスワードを入力してください（Macにログインパスワードがない場合は、先に「ユーザとグループ」で設定してください）")
     } else if crate::account::set_system(&state(), &user, &pw).is_ok() {
         with(|u| u.note.clear());
         gui::request_permissions();
         return go(Page::Permissions);
     } else {
-        t("密码不对，请再试一次", "That is not the password, try again")
+        t("密码不对，请再试一次", "That is not the password, try again", "パスワードが違います。もう一度お試しください")
     };
     with(|u| u.note = note.into());
     render();
@@ -919,59 +911,62 @@ fn permission_rows() -> Vec<Retained<NSView>> {
     vec![
         row(
             Some(("record.circle", NSColor::systemRedColor())),
-            t("屏幕录制", "Screen Recording"),
-            Some(t("没有它客户端是黑屏", "Without it the screen stays black")),
+            t("屏幕录制", "Screen Recording", "画面収録"),
+            Some(t("没有它客户端是黑屏", "Without it the screen stays black", "これがないとクライアントの画面が真っ黒になります")),
             Some(&check(gui::screen_ok(), || gui::open(gui::SETTINGS_SCREEN))),
         ),
         row(
             Some(("hand.point.up.left.fill", NSColor::systemBlueColor())),
-            t("辅助功能", "Accessibility"),
-            Some(t("键盘鼠标要用；需自己在列表里打开开关", "For keyboard and mouse; switch it on in the list yourself")),
+            t("辅助功能", "Accessibility", "アクセシビリティ"),
+            Some(t("键盘鼠标要用；需自己在列表里打开开关", "For keyboard and mouse; switch it on in the list yourself", "キーボードとマウス用。一覧で自分でオンにします")),
             Some(&check(gui::ax_ok(), || gui::open(gui::SETTINGS_AX))),
         ),
     ]
 }
 
 fn page_permissions(root: &NSStackView) {
-    header(root, t("两项授权", "Two permissions"), None);
+    header(root, t("两项授权", "Two permissions", "2つのアクセス許可"), None);
     paragraph(
         root,
         t(
             "在「系统设置 → 隐私与安全性」里允许下面两项。允许后这里会自动变成绿色（「屏幕录制」有时要重开 hyperMAC 才显示）。",
             "Allow these two in System Settings → Privacy & Security. They turn green here once allowed (Screen Recording sometimes only after hyperMAC is reopened).",
+            "「システム設定 → プライバシーとセキュリティ」で次の2つを許可してください。許可するとここが自動的に緑になります（「画面収録」は hyperMAC を開き直さないと反映されないことがあります）。",
         ),
     );
     section(
         root,
-        t("权限", "PERMISSIONS"),
+        t("权限", "PERMISSIONS", "アクセス許可"),
         &permission_rows(),
         Some(t(
             "macOS 26 在第一次有人连上时，还会再问一次「要采集屏幕和音频」，选允许。",
             "On macOS 26 the first connection also asks once whether hyperMAC may capture the screen and audio: allow it.",
+            "macOS 26 では、最初に誰かが接続したときにも「画面とオーディオの収録」をもう一度確認されるので、許可してください。",
         )),
     );
     let go_on = || {
         if let Err(e) = crate::install(&state()) {
-            gui::error(mtm(), t("没能装上自启", "Could not install the login item"), &format!("{e:#}"));
+            gui::error(mtm(), t("没能装上自启", "Could not install the login item", "ログイン項目をインストールできませんでした"), &format!("{e:#}"));
         }
         go(if gui::ssh_on() { Page::Main } else { Page::Ssh });
     };
+    let skip = crate::ext::get().and_then(|e| e.without_host());
     buttons_right(
         root,
         None,
         &[
-            // someone who wants the virtual machines only: no grants, the Mac's own desktop off
-            // (the switch is on the main page's Host tab)
-            button(t("只用虚拟机，跳过", "Virtual Machines Only"), move || {
+            // someone who wants the extension's desktops only (hyperMAC: the virtual machines):
+            // no grants, the Mac's own desktop off (the switch is on the main page's Host tab)
+            button(skip.unwrap_or_default(), move || {
                 if let Err(e) = crate::settings::set(&state(), "host_desktop", false) {
-                    gui::error(mtm(), t("没能保存", "Could not save"), &format!("{e:#}"));
+                    gui::error(mtm(), t("没能保存", "Could not save", "保存できませんでした"), &format!("{e:#}"));
                 }
                 go_on();
             }),
             // without Accessibility a client sees the screen and can do nothing on it: say so
             // on the button, so that this is a choice and not a surprise later
-            primary(if gui::ax_ok() { t("继续", "Continue") } else { t("继续（只能看，不能操作）", "Continue (View Only)") }, go_on),
-        ][if can_virtualize() { 0 } else { 1 }..],
+            primary(if gui::ax_ok() { t("继续", "Continue", "続ける") } else { t("继续（只能看，不能操作）", "Continue (View Only)", "続ける（表示のみ、操作不可）") }, go_on),
+        ][if skip.is_some() { 0 } else { 1 }..],
     );
 }
 
@@ -979,18 +974,18 @@ fn page_permissions(root: &NSStackView) {
 fn ago(then: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let d = now.saturating_sub(then);
-    let (n, zh_unit, en_unit) = match d {
-        0..=119 => return t("刚刚", "just now").into(),
-        120..=7199 => (d / 60, "分钟前", "minutes ago"),
-        7200..=172_799 => (d / 3600, "小时前", "hours ago"),
-        _ => (d / 86400, "天前", "days ago"),
+    let (n, unit) = match d {
+        0..=119 => return t("刚刚", "just now", "たった今").into(),
+        120..=7199 => (d / 60, t(" 分钟前", " minutes ago", "分前")),
+        7200..=172_799 => (d / 3600, t(" 小时前", " hours ago", "時間前")),
+        _ => (d / 86400, t(" 天前", " days ago", "日前")),
     };
-    if zh() { format!("{n} {zh_unit}") } else { format!("{n} {en_unit}") }
+    format!("{n}{unit}")
 }
 
 /// The tokens made so far: who for, when, last used; each can be taken away.
 fn page_tokens(root: &NSStackView) {
-    header(root, t("kRDPclient token", "kRDPclient tokens"), None);
+    header(root, t("kRDPclient token", "kRDPclient tokens", "kRDPclient トークン"), None);
     let st = state();
     let tokens = crate::web::read_tokens(&st.join("tokens.json"));
     let mut list: Vec<(String, crate::web::TokenInfo)> =
@@ -1003,14 +998,14 @@ fn page_tokens(root: &NSStackView) {
                 (false, false) => format!("{} · keel_{}_…", i.name, i.id),
                 (true, false) => format!("keel_{}_…", i.id),
                 // made before the list existed: only the hash is known
-                _ => format!("{} {}…", t("早期的 token，哈希", "An early token, hash"), &hash[..hash.len().min(12)]),
+                _ => format!("{} {}…", t("早期的 token，哈希", "An early token, hash", "初期のトークン、ハッシュ"), &hash[..hash.len().min(12)]),
             };
-            let made = if i.created == 0 { t("创建时间不详", "made: not known").to_string() } else { format!("{} {}", t("创建于", "made"), ago(i.created)) };
-            let used = if i.last_used == 0 { t("还没用过", "never used").to_string() } else { format!("{} {}", t("最后使用", "last used"), ago(i.last_used)) };
+            let made = if i.created == 0 { t("创建时间不详", "made: not known", "作成日時不明").to_string() } else { format!("{} {}", t("创建于", "made", "作成"), ago(i.created)) };
+            let used = if i.last_used == 0 { t("还没用过", "never used", "未使用").to_string() } else { format!("{} {}", t("最后使用", "last used", "最終使用"), ago(i.last_used)) };
             let hash = hash.clone();
-            let del = button(t("删除", "Delete"), move || {
+            let del = button(t("删除", "Delete", "削除"), move || {
                 if let Err(e) = crate::web::revoke_token(&state(), &hash) {
-                    gui::error(mtm(), t("没能删除", "Could not delete"), &format!("{e:#}"));
+                    gui::error(mtm(), t("没能删除", "Could not delete", "削除できませんでした"), &format!("{e:#}"));
                 }
                 render();
             });
@@ -1019,15 +1014,16 @@ fn page_tokens(root: &NSStackView) {
         })
         .collect();
     if rows.is_empty() {
-        paragraph(root, t("还没有 token。", "No tokens yet."));
+        paragraph(root, t("还没有 token。", "No tokens yet.", "トークンはまだありません。"));
     } else {
         section(
             root,
-            t("已发出的 token", "TOKENS"),
+            t("已发出的 token", "TOKENS", "発行済みトークン"),
             &rows,
             Some(t(
                 "kRDPclient 用 Mac 密码添加主机时会自己换一个 token。删除后，用它的客户端要重新添加主机；已经连着的会话不受影响。「最后使用」从这一版开始记。",
                 "kRDPclient trades the Mac password for a token of its own when it adds this host. After a delete, the client that used it must add the host again; a session that is up stays. Last used is recorded from this version on.",
+                "kRDPclient は、Macのパスワードでホストを追加するときに自分用のトークンと引き換えます。削除すると、そのトークンを使っていたクライアントはホストを追加し直す必要があります。接続中のセッションには影響しません。「最終使用」はこのバージョンから記録されます。",
             )),
         );
     }
@@ -1035,33 +1031,34 @@ fn page_tokens(root: &NSStackView) {
         root,
         None,
         &[
-            button(t("新建…", "New…"), || {
+            button(t("新建…", "New…", "新規…"), || {
                 gui::token_dialog(mtm(), &state());
                 render();
             }),
-            primary(t("完成", "Done"), || go(Page::Main)),
+            primary(t("完成", "Done", "完了"), || go(Page::Main)),
         ],
     );
 }
 
 fn page_ssh(root: &NSStackView) {
-    header(root, t("远程登录（SSH）", "Remote Login (SSH)"), None);
+    header(root, t("远程登录（SSH）", "Remote Login (SSH)", "リモートログイン（SSH）"), None);
     paragraph(
         root,
         t(
             "打开后，可以在 kRDPclient 里直接开这台 Mac 的终端。SSH 也用这台 Mac 的账号和密码；局域网里能连到这台 Mac 22 端口的人都可以尝试登录。不需要的话保持关闭，以后随时能在 hyperMAC 里打开。",
             "With it on, kRDPclient can open a terminal on this Mac. SSH also logs in with this Mac's account and password; anyone who can reach this Mac's port 22 can try. Leave it off if you do not need it; you can turn it on in hyperMAC later.",
+            "オンにすると、kRDPclient からこのMacのターミナルを直接開けます。SSH もこのMacのアカウントとパスワードでログインします。ネットワーク上でこのMacの22番ポートに届く人は誰でもログインを試せます。不要ならオフのままにしてください。あとからいつでも hyperMAC でオンにできます。",
         ),
     );
     let on = with(|u| u.ssh_choice);
     let sw = switch(on, |v| with(|u| u.ssh_choice = v));
     section(
         root,
-        t("可选", "OPTIONAL"),
+        t("可选", "OPTIONAL", "オプション"),
         &[row(
             Some(("terminal.fill", NSColor::systemGrayColor())),
-            t("打开远程登录", "Turn on Remote Login"),
-            Some(t("会带你到「系统设置 → 通用 → 共享」，在那里打开", "Takes you to System Settings → General → Sharing to switch it on")),
+            t("打开远程登录", "Turn on Remote Login", "リモートログインをオンにする"),
+            Some(t("会带你到「系统设置 → 通用 → 共享」，在那里打开", "Takes you to System Settings → General → Sharing to switch it on", "「システム設定 → 一般 → 共有」が開くので、そこでオンにしてください")),
             Some(&sw),
         )],
         None,
@@ -1069,7 +1066,7 @@ fn page_ssh(root: &NSStackView) {
     buttons_right(
         root,
         None,
-        &[primary(t("完成", "Done"), || {
+        &[primary(t("完成", "Done", "完了"), || {
             if with(|u| u.ssh_choice) {
                 gui::open(gui::SETTINGS_SHARING);
             }
@@ -1088,20 +1085,20 @@ fn main_header(root: &NSStackView) {
     let paused = crate::settings::get(&st, "paused", false);
     let status = match (installed, pid) {
         (_, Some(_)) if paused => (
-            t("已暂停远程：不接受新连接（在菜单栏图标里恢复）", "Remote paused: no new connections (resume from the menu bar icon)"),
+            t("已暂停远程：不接受新连接（在菜单栏图标里恢复）", "Remote paused: no new connections (resume from the menu bar icon)", "リモートは一時停止中：新しい接続を受け付けません（メニューバーのアイコンから再開）"),
             NSColor::systemOrangeColor(),
         ),
         (_, Some(_)) if !crate::settings::remote(&st) => {
-            (t("远程连接已关闭：没有开放端口", "Remote access is off: no port is open"), NSColor::systemGrayColor())
+            (t("远程连接已关闭：没有开放端口", "Remote access is off: no port is open", "リモート接続はオフです：開いているポートはありません"), NSColor::systemGrayColor())
         }
         // (the pointer of a client then stays where the Mac's is, and nothing it types arrives)
         (_, Some(_)) if !gui::ax_ok() && crate::settings::host_desktop(&st) => (
-            t("服务运行中，但键盘鼠标不可用：缺「辅助功能」权限", "Service running, but no keyboard or mouse: the Accessibility permission is missing"),
+            t("服务运行中，但键盘鼠标不可用：缺「辅助功能」权限", "Service running, but no keyboard or mouse: the Accessibility permission is missing", "サービス実行中。ただしキーボードとマウスは使えません：「アクセシビリティ」の許可がありません"),
             NSColor::systemOrangeColor(),
         ),
-        (_, Some(_)) => (t("服务运行中", "Service running"), NSColor::systemGreenColor()),
-        (true, None) => (t("服务没在运行：检查授权，或稍等它重启", "Service not running: check the permissions, or wait for its restart"), NSColor::systemOrangeColor()),
-        (false, None) => (t("没有开启自动运行", "Not set to run"), NSColor::systemGrayColor()),
+        (_, Some(_)) => (t("服务运行中", "Service running", "サービス実行中"), NSColor::systemGreenColor()),
+        (true, None) => (t("服务没在运行：检查授权，或稍等它重启", "Service not running: check the permissions, or wait for its restart", "サービスが実行されていません：アクセス許可を確認するか、再起動を少し待ってください"), NSColor::systemOrangeColor()),
+        (false, None) => (t("没有开启自动运行", "Not set to run", "自動起動が設定されていません"), NSColor::systemGrayColor()),
     };
     let top = header(root, "hyperMAC", Some((status.0, status.1)));
     // Check for Updates is in the app menu; its progress and result show here, top right,
@@ -1116,7 +1113,7 @@ fn main_header(root: &NSStackView) {
     let restart = match &upd {
         Upd::Installed(_, app) => {
             let app = app.clone();
-            Some(primary(t("立即重启", "Restart Now"), move || reload(app.clone())))
+            Some(primary(t("立即重启", "Restart Now", "今すぐ再起動"), move || reload(app.clone())))
         }
         _ => None,
     };
@@ -1156,11 +1153,15 @@ fn page_main(root: &NSStackView) {
     let now = crate::menubar::status(&st);
     if pid.is_some() {
         let who = if now.connections > 0 {
-            format!("{} {}", now.connections, t("个连接", if now.connections == 1 { "client connected" } else { "clients connected" }))
+            pick(
+                format!("{} 个连接", now.connections),
+                format!("{} {}", now.connections, if now.connections == 1 { "client connected" } else { "clients connected" }),
+                format!("{} 件の接続", now.connections),
+            )
         } else {
-            t("没有连接", "Nobody connected").to_string()
+            t("没有连接", "Nobody connected", "接続なし").to_string()
         };
-        let disconnect = button(t("断开", "Disconnect"), || {
+        let disconnect = button(t("断开", "Disconnect", "切断"), || {
             crate::menubar::disconnect(&state());
             render();
         });
@@ -1169,23 +1170,23 @@ fn page_main(root: &NSStackView) {
         if !gui::ax_ok() && crate::settings::host_desktop(&st) {
             rows.push(row(
                 Some(("exclamationmark.triangle.fill", NSColor::systemOrangeColor())),
-                t("键盘鼠标不可用", "No keyboard or mouse"),
-                Some(t("缺「辅助功能」权限：对方只能看，不能操作", "The Accessibility permission is missing: a client can watch, not act")),
-                Some(&button(t("打开设置…", "Open Settings…"), || gui::open(gui::SETTINGS_AX))),
+                t("键盘鼠标不可用", "No keyboard or mouse", "キーボードとマウスが使えません"),
+                Some(t("缺「辅助功能」权限：对方只能看，不能操作", "The Accessibility permission is missing: a client can watch, not act", "「アクセシビリティ」の許可がありません：相手は見るだけで操作できません")),
+                Some(&button(t("打开设置…", "Open Settings…", "設定を開く…"), || gui::open(gui::SETTINGS_AX))),
             ));
         }
         rows.push(
                 row(
                     Some(("pause.circle.fill", NSColor::systemOrangeColor())),
-                    t("暂停远程", "Pause remote"),
-                    Some(t("不接受新连接；已连着的不断开", "No new connections; the ones up stay")),
+                    t("暂停远程", "Pause remote", "リモートを一時停止"),
+                    Some(t("不接受新连接；已连着的不断开", "No new connections; the ones up stay", "新しい接続を受け付けません。接続中のものは切断されません")),
                     Some(&switch(now.paused, |v| {
                         crate::menubar::set_paused(mtm(), &state(), v);
                         render();
                     })),
                 ),
         );
-        section(&left, t("远程", "REMOTE"), &rows, None);
+        section(&left, t("远程", "REMOTE", "リモート"), &rows, None);
     }
 
     // connection
@@ -1196,23 +1197,23 @@ fn page_main(root: &NSStackView) {
     let first_addr = addrs.first().cloned().unwrap_or_default();
     section(
         &left,
-        t("连接", "CONNECTION"),
+        t("连接", "CONNECTION", "接続"),
         &[
             row(
                 Some(("network", NSColor::systemBlueColor())),
                 &addr_text,
-                Some(&if remote { format!("RDP {rdp_port} · kRDPclient {web_port}") } else { t("远程连接已关闭，没有开放端口", "Remote access is off: no port is open").to_string() }),
-                Some(&button(t("拷贝", "Copy"), move || copy(first_addr.clone()))),
+                Some(&if remote { format!("RDP {rdp_port} · kRDPclient {web_port}") } else { t("远程连接已关闭，没有开放端口", "Remote access is off: no port is open", "リモート接続はオフです。開いているポートはありません").to_string() }),
+                Some(&button(t("拷贝", "Copy", "コピー"), move || copy(first_addr.clone()))),
             ),
             row(
                 Some(("number", NSColor::systemGrayColor())),
-                t("端口", "Ports"),
-                Some(t("443 被别的程序占用时可以换", "Change them when another program has 443")),
-                Some(&button(t("更改…", "Change…"), move || {
+                t("端口", "Ports", "ポート"),
+                Some(t("443 被别的程序占用时可以换", "Change them when another program has 443", "443 をほかのプログラムが使っているときに変更できます")),
+                Some(&button(t("更改…", "Change…", "変更…"), move || {
                     if let Some((r, w)) = gui::ports_dialog(mtm(), rdp_port, web_port) {
                         match crate::settings::set_ports(&state(), r, w) {
                             Ok(()) => gui::restart_service(),
-                            Err(e) => gui::error(mtm(), t("没能保存", "Could not save"), &format!("{e:#}")),
+                            Err(e) => gui::error(mtm(), t("没能保存", "Could not save", "保存できませんでした"), &format!("{e:#}")),
                         }
                     }
                     render();
@@ -1220,12 +1221,12 @@ fn page_main(root: &NSStackView) {
             ),
             row(
                 Some(("key.fill", NSColor::systemOrangeColor())),
-                t("kRDPclient token", "kRDPclient token"),
-                Some(t("添加主机时直接填 Mac 密码也行", "Typing the Mac password in Add host works too")),
+                t("kRDPclient token", "kRDPclient token", "kRDPclient トークン"),
+                Some(t("添加主机时直接填 Mac 密码也行", "Typing the Mac password in Add host works too", "ホスト追加時はMacのパスワードでも可")),
                 Some(&as_view(&hstack(
                     &[
-                        &as_view(&button(t("列表…", "List…"), || go(Page::Tokens))),
-                        &as_view(&button(t("新建…", "New…"), move || gui::token_dialog(mtm(), &state()))),
+                        &as_view(&button(t("列表…", "List…", "一覧…"), || go(Page::Tokens))),
+                        &as_view(&button(t("新建…", "New…", "新規…"), move || gui::token_dialog(mtm(), &state()))),
                     ],
                     8.0,
                 ))),
@@ -1239,47 +1240,52 @@ fn page_main(root: &NSStackView) {
     let set = |key: &'static str| {
         move |v: bool| {
             if let Err(e) = crate::settings::set(&state(), key, v) {
-                gui::error(mtm(), t("没能保存", "Could not save"), &format!("{e:#}"));
+                gui::error(mtm(), t("没能保存", "Could not save", "保存できませんでした"), &format!("{e:#}"));
             }
             render();
         }
     };
     let ssh = gui::ssh_on();
-    section(
-        &right,
-        t("设置", "SETTINGS"),
-        &[
+    // (the extension's desktops: hyperMAC's virtual machines)
+    let others = crate::ext::get().is_some_and(|e| e.tab().is_some());
+    let mut rows = vec![
             row(
                 Some(("antenna.radiowaves.left.and.right", NSColor::systemBlueColor())),
-                t("允许远程连接", "Remote access"),
-                Some(t("关掉后不开放任何端口，虚拟机只能在这台 Mac 上用", "Off: no port is open; the virtual machines are used on this Mac only")),
+                t("允许远程连接", "Remote access", "リモート接続を許可"),
+                Some(if others { t("关掉后不开放任何端口，虚拟机只能在这台 Mac 上用", "Off: no port is open; the virtual machines are used on this Mac only", "オフにするとポートを一切開かず、仮想マシンはこのMac上でのみ使えます") } else { t("关掉后不开放任何端口", "Off: no port is open", "オフにするとポートを一切開きません") }),
                 Some(&switch(crate::settings::remote(&st), |v| {
                     match crate::settings::set(&state(), "remote", v) {
                         // the service reads it when it starts
                         Ok(()) => gui::restart_service(),
-                        Err(e) => gui::error(mtm(), t("没能保存", "Could not save"), &format!("{e:#}")),
+                        Err(e) => gui::error(mtm(), t("没能保存", "Could not save", "保存できませんでした"), &format!("{e:#}")),
                     }
                     render();
                 })),
             ),
+    ];
+    if others {
+        rows.push(
             row(
                 Some(("desktopcomputer", NSColor::systemIndigoColor())),
-                t("远程连接这台 Mac 的桌面", "Remote access to this Mac's desktop"),
-                Some(t("关掉后只能连虚拟机，这台 Mac 自己连不上", "Off: only the virtual machines can be connected to, not this Mac")),
+                t("远程连接这台 Mac 的桌面", "Remote access to this Mac's desktop", "このMacのデスクトップへのリモート接続"),
+                Some(t("关掉后只能连虚拟机，这台 Mac 自己连不上", "Off: only the virtual machines can be connected to, not this Mac", "オフにすると仮想マシンにだけ接続でき、このMac自体には接続できません")),
                 Some(&switch(crate::settings::host_desktop(&st), set("host_desktop"))),
             ),
+        );
+    }
+    rows.extend([
             row(
                 Some(("power", NSColor::systemGreenColor())),
-                t("登录时自动运行", "Run at login"),
-                Some(t("关掉会停止服务，断开当前连接", "Off stops the service and its sessions")),
+                t("登录时自动运行", "Run at login", "ログイン時に自動起動"),
+                Some(t("关掉会停止服务，断开当前连接", "Off stops the service and its sessions", "オフにするとサービスが停止し、現在の接続が切断されます")),
                 Some(&switch(installed, |v| {
                     if v {
                         if let Err(e) = crate::install(&state()) {
-                            gui::error(mtm(), t("没能装上自启", "Could not install the login item"), &format!("{e:#}"));
+                            gui::error(mtm(), t("没能装上自启", "Could not install the login item", "ログイン項目をインストールできませんでした"), &format!("{e:#}"));
                         }
                     } else if gui::confirm_uninstall(mtm()) {
                         if let Err(e) = crate::uninstall() {
-                            gui::error(mtm(), t("卸载失败", "Uninstall failed"), &format!("{e:#}"));
+                            gui::error(mtm(), t("卸载失败", "Uninstall failed", "アンインストールできませんでした"), &format!("{e:#}"));
                         }
                     }
                     render();
@@ -1287,35 +1293,46 @@ fn page_main(root: &NSStackView) {
             ),
             row(
                 Some(("film.fill", NSColor::systemPurpleColor())),
-                t("H.264 硬件视频", "H.264 hardware video"),
-                Some(t("kRDPclient 用；关掉则走 RemoteFX", "For kRDPclient; off falls back to RemoteFX")),
+                t("H.264 硬件视频", "H.264 hardware video", "H.264 ハードウェアビデオ"),
+                Some(t("kRDPclient 用；关掉则走 RemoteFX", "For kRDPclient; off falls back to RemoteFX", "kRDPclient 用。オフにすると RemoteFX を使います")),
                 Some(&switch(feature("video"), set("video"))),
             ),
             row(
+                Some(("rectangle.arrowtriangle.2.inward", NSColor::systemIndigoColor())),
+                t("显示器跟随客户端比例", "Display takes the client's shape", "ディスプレイをクライアントの比率に合わせる"),
+                Some(t(
+                    "没接显示器的 Mac：连接时按客户端比例用 1920×1080 或 1920×1200 的虚拟显示器；下次连接起生效",
+                    "A Mac without a monitor gets a virtual display of the client's shape at a login, 1920×1080 or 1920×1200; from the next connection on",
+                    "モニタのないMac：接続時にクライアントの比率に合わせて 1920×1080 か 1920×1200 の仮想ディスプレイを使います。次の接続から有効",
+                )),
+                Some(&switch(crate::settings::fit(&st), set("fit"))),
+            ),
+            row(
                 Some(("speaker.wave.2.fill", NSColor::systemPinkColor())),
-                t("声音", "Sound"),
-                Some(t("把这台 Mac 的声音传到客户端", "Plays this Mac's sound on the client")),
+                t("声音", "Sound", "サウンド"),
+                Some(t("把这台 Mac 的声音传到客户端", "Plays this Mac's sound on the client", "このMacの音をクライアントで再生します")),
                 Some(&switch(feature("sound"), set("sound"))),
             ),
             row(
                 Some(("speaker.slash.fill", NSColor::systemOrangeColor())),
-                t("远程时 Mac 静音", "Mute the Mac while remote"),
+                t("远程时 Mac 静音", "Mute the Mac while remote", "リモート中はMacを消音"),
                 Some(t(
                     "有连接时这台 Mac 不出声，立即生效；客户端响不响看客户端自己的声音开关",
                     "No sound from this Mac while connected, at once; the client's own sound switch decides there",
+                    "接続中はこのMacから音を出しません（すぐに反映）。クライアント側で鳴るかはクライアントのサウンド設定次第です",
                 )),
                 Some(&switch(feature("mute_mac"), set("mute_mac"))),
             ),
             row(
                 Some(("doc.on.clipboard.fill", NSColor::systemTealColor())),
-                t("剪贴板", "Clipboard"),
-                Some(t("文字和图片双向复制粘贴", "Copy and paste text and pictures both ways")),
+                t("剪贴板", "Clipboard", "クリップボード"),
+                Some(t("文字和图片双向复制粘贴", "Copy and paste text and pictures both ways", "テキストと画像を双方向にコピー＆ペースト")),
                 Some(&switch(feature("clip"), set("clip"))),
             ),
             row(
                 Some(("terminal.fill", NSColor::systemGrayColor())),
-                t("远程登录（SSH）", "Remote Login (SSH)"),
-                Some(t("在 kRDPclient 里开这台 Mac 的终端", "A terminal on this Mac from kRDPclient")),
+                t("远程登录（SSH）", "Remote Login (SSH)", "リモートログイン（SSH）"),
+                Some(t("在 kRDPclient 里开这台 Mac 的终端", "A terminal on this Mac from kRDPclient", "kRDPclient からこのMacのターミナルを開く")),
                 Some(&switch(ssh, move |_| {
                     if ssh {
                         gui::open(gui::SETTINGS_SHARING);
@@ -1325,10 +1342,15 @@ fn page_main(root: &NSStackView) {
                     render();
                 })),
             ),
-        ],
+    ]);
+    section(
+        &right,
+        t("设置", "SETTINGS", "設定"),
+        &rows,
         Some(t(
             "视频、声音、剪贴板从下一次连接起生效。",
             "Video, sound and clipboard apply from the next connection on.",
+            "ビデオ、サウンド、クリップボードは次の接続から反映されます。",
         )),
     );
 
@@ -1336,29 +1358,30 @@ fn page_main(root: &NSStackView) {
     let host = crate::settings::host_desktop(&st);
     section(
         &left,
-        t("权限", "PERMISSIONS"),
+        t("权限", "PERMISSIONS", "アクセス許可"),
         &permission_rows(),
-        (!host).then_some(t("只连虚拟机时这两项都不需要。", "Neither is needed while only the virtual machines are served.")),
+        (!host).then_some(t("只连虚拟机时这两项都不需要。", "Neither is needed while only the virtual machines are served.", "仮想マシンだけに接続する場合、どちらも不要です。")),
     );
 
     // account
     let creds = crate::account::read(&st).unwrap_or_default();
     let (sub, warn) = if !creds.is_system() {
-        (t("单独设的 hyperMAC 密码（hypermac passwd）", "A separate hyperMAC password (hypermac passwd)"), false)
+        (t("单独设的 hyperMAC 密码（hypermac passwd）", "A separate hyperMAC password (hypermac passwd)", "別に設定した hyperMAC パスワード（hypermac passwd）"), false)
     } else if creds.hash_current() {
-        (t("密码 = 这台 Mac 的登录密码", "Password: this Mac's login password"), false)
+        (t("密码 = 这台 Mac 的登录密码", "Password: this Mac's login password", "パスワード＝このMacのログインパスワード"), false)
     } else {
         (
             t(
                 "Mac 密码改过了：kRDPclient 照常；mstsc 要先用新密码登录一次 kRDPclient，或在这里重新输入",
                 "The Mac password changed: kRDPclient works; mstsc needs one kRDPclient login with the new one, or type it here",
+                "Macのパスワードが変わりました：mstsc は新パスワードで kRDPclient に一度ログインか再入力",
             ),
             true,
         )
     };
     section(
         &right,
-        t("账号", "ACCOUNT"),
+        t("账号", "ACCOUNT", "アカウント"),
         &[row(
             Some(if warn {
                 ("exclamationmark.triangle.fill", NSColor::systemOrangeColor())
@@ -1367,7 +1390,7 @@ fn page_main(root: &NSStackView) {
             }),
             &creds.user,
             Some(sub),
-            Some(&button(t("重新输入密码…", "Type password again…"), || {
+            Some(&button(t("重新输入密码…", "Type password again…", "パスワードを再入力…"), || {
                 let _ = gui::password_dialog(mtm(), &state());
                 render();
             })),
@@ -1387,7 +1410,7 @@ fn page_main(root: &NSStackView) {
     columns.setAlignment(NSLayoutAttribute::Top);
     root.addArrangedSubview(&columns);
 
-    let _ = zh();
+    let _ = gui::lang();
 }
 
 // ---- Check for Updates ----------------------------------------------------------------------
@@ -1395,22 +1418,22 @@ fn page_main(root: &NSStackView) {
 fn upd_status(upd: &Upd) -> String {
     match upd {
         Upd::Idle => match crate::update::running_tag() {
-            Some(_) => t("从 GitHub 上的 hyperMAC 检查新版本", "Checks hyperMAC on GitHub for a newer version").into(),
-            None => t("开发版（没有发布标签）", "Development build (no release tag)").into(),
+            Some(_) => t("从 GitHub 上的 hyperMAC 检查新版本", "Checks hyperMAC on GitHub for a newer version", "GitHub で hyperMAC の新しいバージョンを確認します").into(),
+            None => t("开发版（没有发布标签）", "Development build (no release tag)", "開発版（リリースタグなし）").into(),
         },
-        Upd::Checking => t("正在检查…", "Checking…").into(),
-        Upd::UpToDate => t("✓ 已是最新版本", "✓ Up to date").into(),
+        Upd::Checking => t("正在检查…", "Checking…", "確認中…").into(),
+        Upd::UpToDate => t("✓ 已是最新版本", "✓ Up to date", "✓ 最新バージョンです").into(),
         Upd::Installed(tag, _) => format!(
             "{} {}",
             short_tag(tag),
-            t("已装好，重启后生效（正在连着的会话会断开几秒）", "is installed; it takes over after a restart (a session drops for a few seconds)")
+            t("已装好，重启后生效（正在连着的会话会断开几秒）", "is installed; it takes over after a restart (a session drops for a few seconds)", "をインストールしました。再起動後に反映されます（接続中のセッションは数秒切断されます）")
         ),
         Upd::Downloading(p, total) => {
             let got = p.received.load(Ordering::Relaxed);
             if *total > 0 && got < *total {
-                format!("{} {}%", t("正在下载新版本…", "Downloading the new version…"), got * 100 / total)
+                format!("{} {}%", t("正在下载新版本…", "Downloading the new version…", "新しいバージョンをダウンロード中…"), got * 100 / total)
             } else {
-                t("正在检查并安装…", "Checking and installing…").into()
+                t("正在检查并安装…", "Checking and installing…", "確認してインストール中…").into()
             }
         }
     }
@@ -1454,7 +1477,7 @@ fn on_checked(result: Result<Option<crate::update::Release>, String>) {
         Ok(None) => return set_upd(Upd::UpToDate),
         Err(e) => {
             set_upd(Upd::Idle);
-            return gui::error(mtm(), t("没能检查更新", "Cannot check for updates"), &e);
+            return gui::error(mtm(), t("没能检查更新", "Cannot check for updates", "アップデートを確認できません"), &e);
         }
     };
     // the release's notes and the commits since this build, in a box that scrolls (a long list
@@ -1465,7 +1488,7 @@ fn on_checked(result: Result<Option<crate::update::Release>, String>) {
         long.push_str("\n\n");
     }
     if !release.changes.is_empty() {
-        long.push_str(if release.partial { t("最近的改动：\n", "Latest changes:\n") } else { t("这次的改动：\n", "What changed:\n") });
+        long.push_str(if release.partial { t("最近的改动：\n", "Latest changes:\n", "最近の変更：\n") } else { t("这次的改动：\n", "What changed:\n", "今回の変更：\n") });
         for c in release.changes.iter().take(MAX_LISTED) {
             long.push_str(&format!("• {c}\n"));
         }
@@ -1476,9 +1499,10 @@ fn on_checked(result: Result<Option<crate::update::Release>, String>) {
     let text = t(
         "更新会下载新版本、核对签名，替换「应用程序」里的 hyperMAC；装好后再问你要不要立即重启（重启时正在连着的会话会断开几秒）。授权不用重新给。",
         "Updating downloads the new version, checks its signature and replaces hyperMAC in Applications; then it asks whether to restart now (a session in progress drops for a few seconds then). The permissions stay.",
+        "アップデートでは新しいバージョンをダウンロードして署名を確認し、「アプリケーション」の hyperMAC を置き換えます。そのあと今すぐ再起動するか確認します（再起動時、接続中のセッションは数秒切断されます）。アクセス許可はそのまま引き継がれます。",
     );
-    let title = format!("{} {}", t("有新版本：", "New version:"), short_tag(&release.tag));
-    if gui::ask_long(mtm(), &title, text, long.trim_end(), &[t("以后再说", "Later"), t("更新", "Update")]) != 1 {
+    let title = format!("{} {}", t("有新版本：", "New version:", "新しいバージョン："), short_tag(&release.tag));
+    if gui::ask_long(mtm(), &title, text, long.trim_end(), &[t("以后再说", "Later", "あとで"), t("更新", "Update", "アップデート")]) != 1 {
         return set_upd(Upd::Idle);
     }
     start_install(release);
@@ -1495,7 +1519,7 @@ fn short_tag(tag: &str) -> String {
 
 fn start_install(release: crate::update::Release) {
     let Some(app) = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| crate::app_bundle(&e)) else {
-        return gui::error(mtm(), t("没能更新", "Cannot update"), t("找不到 hyperMAC.app", "hyperMAC.app not found"));
+        return gui::error(mtm(), t("没能更新", "Cannot update", "アップデートできません"), t("找不到 hyperMAC.app", "hyperMAC.app not found", "hyperMAC.app が見つかりません"));
     };
     let progress = Arc::new(crate::update::Progress::default());
     set_upd(Upd::Downloading(progress.clone(), release.size));
@@ -1525,17 +1549,18 @@ fn start_install(release: crate::update::Release) {
 fn on_installed(result: Result<(), String>, app: PathBuf, tag: String) {
     if let Err(e) = result {
         set_upd(Upd::Idle);
-        return gui::error(mtm(), t("更新没有完成", "The update did not complete"), &e);
+        return gui::error(mtm(), t("更新没有完成", "The update did not complete", "アップデートが完了しませんでした"), &e);
     }
     // ask before the restart: whoever is connected through hyperMAC drops for a few seconds
-    let title = format!("{} {}", short_tag(&tag), t("已经装好", "is installed"));
+    let title = format!("{} {}", short_tag(&tag), t("已经装好", "is installed", "をインストールしました"));
     let text = t(
         "现在重启 hyperMAC 就换成新版本：后台服务重启，正在通过 hyperMAC 连着的会话会断开几秒，之后重新连上即可；这个窗口也会重新打开。\n\n选「稍后」的话，新版本在下次重启服务（或下次打开 hyperMAC）时生效。",
         "Restart hyperMAC now to switch to the new version: the background service restarts, a session connected through hyperMAC drops for a few seconds (reconnect then), and this window reopens.\n\nWith \"Later\" the new version takes over at the next service restart (or the next time you open hyperMAC).",
+        "今 hyperMAC を再起動すると新しいバージョンに切り替わります：バックグラウンドのサービスが再起動し、hyperMAC 経由で接続中のセッションは数秒切断されます（そのあと接続し直してください）。このウインドウも開き直します。\n\n「あとで」を選ぶと、次にサービスを再起動したとき（または次に hyperMAC を開いたとき）に新しいバージョンになります。",
     );
     // the status line says so while the question is up (it showed the download's last percentage)
     set_upd(Upd::Installed(tag, app.clone()));
-    if gui::ask(mtm(), &title, text, &[t("稍后", "Later"), t("立即重启", "Restart Now")]) != 1 {
+    if gui::ask(mtm(), &title, text, &[t("稍后", "Later", "あとで"), t("立即重启", "Restart Now", "今すぐ再起動")]) != 1 {
         return;
     }
     reload(app);

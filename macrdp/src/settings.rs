@@ -52,6 +52,16 @@ pub fn host_desktop(state: &Path) -> bool {
     on(state, "host_desktop", "MACRDP_HOST_DESKTOP")
 }
 
+/// "fit" (missing = off): on a Mac without a monitor, a login puts a virtual display of the
+/// client's shape (1920×1080 or 1920×1200) in place of the Mac's own 1920×1080 (vdisplay.rs).
+/// Read at each connection.
+pub fn fit(state: &Path) -> bool {
+    match std::env::var("MACRDP_FIT") {
+        Ok(v) => v != "0",
+        Err(_) => get(state, "fit", false),
+    }
+}
+
 /// A switch whose default is `default` (e.g. "paused", off unless set).
 pub fn get(state: &Path, key: &str, default: bool) -> bool {
     read(state).get(key).and_then(|v| v.as_bool()).unwrap_or(default)

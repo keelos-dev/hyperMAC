@@ -216,7 +216,7 @@ fn put_png_on(pb: &NSPasteboard, png: &[u8]) -> Option<isize> {
     autoreleasepool(|_| {
         let data = NSData::with_bytes(png);
         let tiff = NSBitmapImageRep::imageRepWithData(&data).and_then(|r| r.TIFFRepresentation());
-        pb.clearContents();
+        crate::clip::this_mac_only(pb);
         let ok = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
         if let Some(t) = tiff {
             unsafe { pb.setData_forType(Some(&t), NSPasteboardTypeTIFF) };
@@ -280,17 +280,25 @@ pub fn png_and_tiff(file: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
 
 /// A picture is promised on the pasteboard (PNG and TIFF), its data to come from `owner`
 /// when something reads it (clip.rs `promise_command`). Returns the pasteboard's changeCount.
-pub fn promise_on(pb: &NSPasteboard, owner: &objc2::runtime::AnyObject) -> isize {
+pub fn promise_on(
+    pb: &NSPasteboard,
+    owner: &objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardItemDataProvider>,
+) -> isize {
     let both = unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] };
     let types = objc2_foundation::NSArray::from_slice(&both);
-    unsafe { pb.declareTypes_owner(&types, Some(owner)) };
+    // (cleared, for this Mac only; writeObjects keeps that, declareTypes would clear it again)
+    crate::clip::this_mac_only(pb);
+    let item = objc2_app_kit::NSPasteboardItem::new();
+    item.setDataProvider_forTypes(owner, &types);
+    let items = objc2_foundation::NSArray::from_retained_slice(&[objc2::runtime::ProtocolObject::from_retained(item)]);
+    pb.writeObjects(&items);
     pb.changeCount()
 }
 
 /// The promised data, given when asked for: `tiff` says which of the two.
-pub fn keep_promise(pb: &NSPasteboard, tiff: bool, data: &[u8]) -> bool {
+pub fn keep_promise(item: &objc2_app_kit::NSPasteboardItem, tiff: bool, data: &[u8]) -> bool {
     let kind = unsafe { if tiff { NSPasteboardTypeTIFF } else { NSPasteboardTypePNG } };
-    pb.setData_forType(Some(&NSData::with_bytes(data)), kind)
+    item.setData_forType(&NSData::with_bytes(data), kind)
 }
 
 pub fn is_tiff(kind: &objc2_foundation::NSString) -> bool {

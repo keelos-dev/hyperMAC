@@ -10,13 +10,30 @@ use std::path::PathBuf;
 
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSAccessibility, NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSTitlePosition, NSWindowOrderingMode, NSCellImagePosition, NSStackViewDistribution, NSWindow, NSWindowStyleMask, NSAlert, NSAlertStyle, NSColor, NSFontWeightMedium, NSFontWeightRegular, NSOpenPanel, NSSecureTextField, NSStackView, NSTextField, NSView};
 use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize};
 
-use super::{as_view, button, copy, fixed_size, hstack, insets, label, mtm, render, row, same_width, section, spacer, switch, with, wrapping};
-use crate::gui::{ns, t, zh};
+use macrdp::ui::{self, as_view, button, copy, fixed_size, hstack, insets, label, mtm, render, row, same_width, section, spacer, switch, wrapping};
+use macrdp::gui::{ns, pick, t};
 use crate::vms::{guests_dir, root, storage, vm_dir};
+
+/// This tab's own state (main thread).
+#[derive(Default)]
+struct State {
+    /// what was just asked of a VM: its row says "Starting…", "Shutting down…" and so on until
+    /// the VM is there
+    pending: Vec<(String, Op, std::time::Instant)>,
+    /// New Virtual Machine's steps, while open
+    wizard: Option<Wizard>,
+}
+
+thread_local! {
+    static STATE: std::cell::RefCell<State> = Default::default();
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with(|s| f(&mut s.borrow_mut()))
+}
 
 /// One VM as the tab shows it.
 #[derive(Clone, Debug)]
@@ -85,12 +102,12 @@ impl Op {
 
     fn text(self) -> &'static str {
         match self {
-            Op::Start => t("正在启动…", "Starting…"),
-            Op::Stop => t("正在关机…", "Shutting down…"),
-            Op::Kill => t("正在关闭…", "Stopping…"),
-            Op::Pause => t("正在暂停…", "Pausing…"),
-            Op::Resume => t("正在继续…", "Resuming…"),
-            Op::Suspend => t("正在挂起…", "Suspending…"),
+            Op::Start => t("正在启动…", "Starting…", "起動中…"),
+            Op::Stop => t("正在关机…", "Shutting down…", "シャットダウン中…"),
+            Op::Kill => t("正在关闭…", "Stopping…", "停止中…"),
+            Op::Pause => t("正在暂停…", "Pausing…", "一時停止中…"),
+            Op::Resume => t("正在继续…", "Resuming…", "再開中…"),
+            Op::Suspend => t("正在挂起…", "Suspending…", "サスペンド中…"),
         }
     }
 }
@@ -112,7 +129,7 @@ fn ask(name: &str, cmd: &str, op: Op) {
     match ctl_request(name, cmd) {
         Ok(a) => match str_of(&a, "error") {
             Some(e) => {
-                alert(t("没能执行", "That did not work"), e, &[t("好", "OK")], None, true);
+                alert(t("没能执行", "That did not work", "実行できませんでした"), e, &[t("好", "OK", "OK")], None, true);
             }
             None => mark(name, op),
         },
@@ -177,6 +194,45 @@ fn edit(name: &str, f: impl FnOnce(&mut serde_json::Map<String, serde_json::Valu
     }
 }
 
+/// Can this Mac run virtual machines? Not when it is one itself (hyperMAC installed in a macOS
+/// guest so that the guest serves its own desktop): there it is the RDP server only. Asked of
+/// the system: `kern.hv_vmm_present` (1 inside a virtual machine) and `kern.hv_support` (0 where
+/// neither Virtualization.framework nor Hypervisor.framework works). Not known = yes.
+/// (Should macOS guests ever get nested virtualization, hv_support alone is the test.)
+pub fn can_virtualize() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    fn sysctl(name: &std::ffi::CStr) -> Option<libc::c_int> {
+        let (mut v, mut len): (libc::c_int, libc::size_t) = (0, std::mem::size_of::<libc::c_int>());
+        let r = unsafe { libc::sysctlbyname(name.as_ptr(), (&mut v as *mut libc::c_int).cast(), &mut len, std::ptr::null_mut(), 0) };
+        (r == 0).then_some(v)
+    }
+    *CAN.get_or_init(|| sysctl(c"kern.hv_support") != Some(0) && sysctl(c"kern.hv_vmm_present") != Some(1))
+}
+
+/// The tab on a Mac that is itself a virtual machine: it has no hypervisor to offer, and the
+/// tab says so (user 2026-11-11: keep the tab, say why it is empty).
+pub fn page_unavailable(root: &NSStackView, width: f64) {
+    let card = ui::vstack(&[], 8.0);
+    card.setEdgeInsets(NSEdgeInsets { top: 28.0, left: 0.0, bottom: 28.0, right: 0.0 });
+    card.addArrangedSubview(&label(
+        t("这台 Mac 本身是一台虚拟机", "This Mac is itself a virtual machine", "このMac自体が仮想マシンです"),
+        15.0,
+        unsafe { objc2_app_kit::NSFontWeightSemibold },
+        &NSColor::labelColor(),
+    ));
+    card.addArrangedSubview(&wrapping(
+        t(
+            "虚拟机里不能再运行虚拟机，所以这里的功能不可用。hyperMAC 在这台机器上只做远程桌面：别的电脑可以连它的桌面，设置在「主机」页。",
+            "A virtual machine cannot run virtual machines, so this part is not available here. On this machine hyperMAC is the remote desktop only: other computers can connect to its desktop; the settings are on the Host tab.",
+            "仮想マシンの中では仮想マシンを実行できないため、この機能はここでは使えません。このマシンでは hyperMAC はリモートデスクトップとしてだけ動作します：ほかのコンピュータからこのデスクトップに接続でき、設定は「ホスト」タブにあります。",
+        ),
+        13.0,
+        &NSColor::secondaryLabelColor(),
+        width - 40.0,
+    ));
+    root.addArrangedSubview(&card);
+}
+
 // ---- the tab --------------------------------------------------------------------------------
 
 pub fn page(root_stack: &NSStackView, width: f64) {
@@ -184,15 +240,15 @@ pub fn page(root_stack: &NSStackView, width: f64) {
     settle(&list);
     let running = list.iter().filter(|v| v.info.is_some()).count();
 
-    let status = if zh() {
-        format!("{} 台虚拟机，{} 台在运行", list.len(), running)
-    } else {
-        format!("{} virtual machines, {} running", list.len(), running)
-    };
+    let status = pick(
+        format!("{} 台虚拟机，{} 台在运行", list.len(), running),
+        format!("{} virtual machines, {} running", list.len(), running),
+        format!("仮想マシン {} 台、{} 台実行中", list.len(), running),
+    );
     let dot_color = if running > 0 { NSColor::systemGreenColor() } else { NSColor::tertiaryLabelColor() };
     let dot = label("●", 11.0, unsafe { NSFontWeightRegular }, &dot_color);
     let status_l = label(&status, 12.0, unsafe { NSFontWeightMedium }, &NSColor::secondaryLabelColor());
-    let new = button(t("新建虚拟机…", "New Virtual Machine…"), new_vm);
+    let new = button(t("新建虚拟机…", "New Virtual Machine…", "新規仮想マシン…"), new_vm);
     let head = hstack(&[&dot, &status_l, &spacer(), &new], 6.0);
     root_stack.addArrangedSubview(&head);
     same_width(&head, root_stack, insets(root_stack));
@@ -202,6 +258,7 @@ pub fn page(root_stack: &NSStackView, width: f64) {
             t(
                 "找不到虚拟机程序（hypermac-vm）：重新安装 hyperMAC（源码安装则重新运行 build.sh）。",
                 "The VM program (hypermac-vm) is missing: install hyperMAC again (from source: run build.sh again).",
+                "仮想マシンのプログラム（hypermac-vm）が見つかりません：hyperMAC をインストールし直してください（ソースからの場合は build.sh をもう一度実行）。",
             ),
             13.0,
             &NSColor::systemOrangeColor(),
@@ -214,6 +271,7 @@ pub fn page(root_stack: &NSStackView, width: f64) {
             t(
                 "还没有虚拟机。点「新建虚拟机…」，选一个 macOS 的 .ipsw 恢复映像或 Linux 的 .iso 安装盘。",
                 "No virtual machines yet. Click New Virtual Machine… and choose a macOS restore image (.ipsw) or a Linux installer (.iso).",
+                "仮想マシンはまだありません。「新規仮想マシン…」をクリックして、macOS の復元イメージ（.ipsw）か Linux のインストーラ（.iso）を選んでください。",
             ),
             13.0,
             &NSColor::secondaryLabelColor(),
@@ -224,29 +282,30 @@ pub fn page(root_stack: &NSStackView, width: f64) {
         let rows: Vec<Retained<NSView>> = list.iter().map(vm_row).collect();
         section(
             root_stack,
-            t("虚拟机", "VIRTUAL MACHINES"),
+            t("虚拟机", "VIRTUAL MACHINES", "仮想マシン"),
             &rows,
             Some(t(
                 "虚拟机在宿主上不开窗口，关掉这个窗口、重启服务它们照样运行。kRDPclient 连这台 Mac 时，每台虚拟机多显示一项；「控制台」用于安装和登录窗。",
                 "The VMs show no window on this Mac and keep running when this window closes or the service restarts. kRDPclient lists each VM beside this Mac; Console is for installing and the login window.",
+                "仮想マシンはこのMac上にウインドウを表示せず、このウインドウを閉じてもサービスを再起動しても動き続けます。kRDPclient でこのMacに接続すると、仮想マシンごとに項目が1つ増えます。「コンソール」はインストールとログイン画面用です。",
             )),
         );
     }
     // where they are kept (vms.rs `storage`)
     let at = storage();
-    let change = button(t("更改…", "Change…"), move || change_storage(running));
+    let change = button(t("更改…", "Change…", "変更…"), move || change_storage(running));
     let sub = match free_gb(&at) {
-        Some(g) if zh() => format!("可用 {g} GB"),
-        Some(g) => format!("{g} GB free"),
-        None => t("这个位置现在不在（磁盘没接上？）", "This folder is not there now (is the disk attached?)").into(),
+        Some(g) => pick(format!("可用 {g} GB"), format!("{g} GB free"), format!("空き {g} GB")),
+        None => t("这个位置现在不在（磁盘没接上？）", "This folder is not there now (is the disk attached?)", "この場所が今ありません（ディスクが接続されていますか？）").into(),
     };
     section(
         root_stack,
-        t("存储位置", "STORAGE"),
+        t("存储位置", "STORAGE", "保存場所"),
         &[row(Some(("externaldrive", NSColor::secondaryLabelColor())), &at.display().to_string(), Some(&sub), Some(&change))],
         Some(t(
             "里面是 guests（每台虚拟机一个文件夹）和 iso（安装盘，新建向导会列出里面的文件）。更改位置不会搬动已有的虚拟机：要带过去的话，先停机，把它在 guests 里的文件夹移到新位置的 guests 里。",
             "It holds guests (one folder per virtual machine) and iso (installers; the New Virtual Machine window lists the files in it). Changing it does not move the machines there are: to take one along, stop it and move its folder from guests into the new place's guests.",
+            "中には guests（仮想マシンごとに1フォルダ）と iso（インストーラ。新規作成ウインドウにここのファイルが表示されます）があります。場所を変えても既存の仮想マシンは移動しません：持っていくには、停止してから guests 内のフォルダを新しい場所の guests に移動してください。",
         )),
     );
 }
@@ -263,16 +322,16 @@ fn free_gb(p: &std::path::Path) -> Option<u64> {
 fn change_storage(running: usize) {
     if running > 0 {
         alert(
-            t("先停止运行中的虚拟机", "Stop the running virtual machines first"),
-            t("更改存储位置后，列表只显示新位置里的虚拟机。", "After the change the list shows only the machines of the new place."),
-            &[t("好", "OK")],
+            t("先停止运行中的虚拟机", "Stop the running virtual machines first", "先に実行中の仮想マシンを停止してください"),
+            t("更改存储位置后，列表只显示新位置里的虚拟机。", "After the change the list shows only the machines of the new place.", "保存場所を変更すると、一覧には新しい場所の仮想マシンだけが表示されます。"),
+            &[t("好", "OK", "OK")],
             None,
             false,
         );
         return;
     }
     let panel = NSOpenPanel::openPanel(mtm());
-    panel.setMessage(Some(&ns(t("选一个文件夹放虚拟机和安装盘", "Choose a folder for the virtual machines and the installers"))));
+    panel.setMessage(Some(&ns(t("选一个文件夹放虚拟机和安装盘", "Choose a folder for the virtual machines and the installers", "仮想マシンとインストーラを置くフォルダを選択"))));
     panel.setCanChooseDirectories(true);
     panel.setCanChooseFiles(false);
     panel.setCanCreateDirectories(true);
@@ -285,18 +344,18 @@ fn change_storage(running: usize) {
     // holds 103 bytes, leave room for the VM's name and the file's
     if dir.as_os_str().len() > 50 {
         alert(
-            t("这个路径太长", "This path is too long"),
-            t("虚拟机运行时的通信文件放在它的文件夹里，路径有长度上限。请选一个路径更短的文件夹（50 个字符以内）。", "A running machine keeps its sockets in its folder, and their path has a limit. Choose a folder with a shorter path (50 characters at most)."),
-            &[t("好", "OK")],
+            t("这个路径太长", "This path is too long", "パスが長すぎます"),
+            t("虚拟机运行时的通信文件放在它的文件夹里，路径有长度上限。请选一个路径更短的文件夹（50 个字符以内）。", "A running machine keeps its sockets in its folder, and their path has a limit. Choose a folder with a shorter path (50 characters at most).", "実行中の仮想マシンは通信用のファイルを自分のフォルダに置き、そのパスには長さの上限があります。もっと短いパス（50文字以内）のフォルダを選んでください。"),
+            &[t("好", "OK", "OK")],
             None,
             true,
         );
         return;
     }
     let made = std::fs::create_dir_all(dir.join("guests")).and_then(|_| std::fs::create_dir_all(dir.join("iso")));
-    let saved = made.map_err(anyhow::Error::from).and_then(|_| crate::settings::set_str(&super::state(), "vm_dir", &dir.to_string_lossy()));
+    let saved = made.map_err(anyhow::Error::from).and_then(|_| macrdp::settings::set_str(&ui::state(), "vm_dir", &dir.to_string_lossy()));
     if let Err(e) = saved {
-        alert(t("没能更改存储位置", "The storage folder was not changed"), &format!("{e:#}"), &[t("好", "OK")], None, true);
+        alert(t("没能更改存储位置", "The storage folder was not changed", "保存場所を変更できませんでした"), &format!("{e:#}"), &[t("好", "OK", "OK")], None, true);
     }
     render();
 }
@@ -313,13 +372,13 @@ fn act(f: impl Fn() + 'static) -> Act {
 fn icon_button(symbol: &str, tip: &str, action: Act) -> Retained<NSView> {
     let b = button("", || {});
     b.setBezelStyle(NSBezelStyle::FlexiblePush);
-    b.setImage(super::symbol(symbol, 12.0).as_deref());
+    b.setImage(ui::symbol(symbol, 12.0).as_deref());
     b.setImagePosition(NSCellImagePosition::ImageOnly);
     b.setToolTip(Some(&ns(tip)));
     b.setAccessibilityLabel(Some(&ns(tip)));
     fixed_size(&b, 30.0, 26.0);
     match action {
-        Some(f) => super::bind(&b, f),
+        Some(f) => ui::bind(&b, f),
         None => b.setEnabled(false),
     }
     as_view(&b)
@@ -341,7 +400,7 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         _ => "Linux",
     };
     let (cpus, mem) = (num_of(c, "cpus"), num_of(c, "mem_gb"));
-    let spec = if zh() { format!("{os} · {cpus} 核 · {mem} GB") } else { format!("{os} · {cpus} CPU · {mem} GB") };
+    let spec = pick(format!("{os} · {cpus} 核 · {mem} GB"), format!("{os} · {cpus} CPU · {mem} GB"), format!("{os} · {cpus} コア · {mem} GB"));
     let name = vm.name.clone();
     let op = with(|u| u.pending.iter().find(|(n, _, _)| n == &vm.name).map(|(_, op, _)| *op));
 
@@ -350,8 +409,8 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         (None, None, None, None, None, None, None, None, None);
     // Windows on bhyve: its windows as windows of the Mac (vm/src/coherence.rs)
     // the third one starts, pauses or resumes
-    let (mut run_icon, mut run_tip) = ("play.fill", t("启动", "Start"));
-    let mut delete_tip = t("删除…", "Delete…");
+    let (mut run_icon, mut run_tip) = ("play.fill", t("启动", "Start", "起動"));
+    let mut delete_tip = t("删除…", "Delete…", "削除…");
     // rare, and only for a macOS guest: a text button before the icons
     let mut lead: Vec<Retained<NSView>> = Vec::new();
     // the row's ground says how the machine is (user 2026-11-11: running light green, paused
@@ -364,7 +423,7 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         act(move || {
             if own_window {
                 if let Err(e) = crate::vmwin::request(&n, "console") {
-                    alert(t("没能打开控制台", "Could not open the console"), &format!("{e:#}"), &[t("好", "OK")], None, true);
+                    alert(t("没能打开控制台", "Could not open the console", "コンソールを開けませんでした"), &format!("{e:#}"), &[t("好", "OK", "OK")], None, true);
                 }
             } else {
                 let _ = ctl_request(&n, "console");
@@ -382,7 +441,7 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
             if what.starts_with("win:failed:") {
                 tint = Some(NSColor::systemRedColor());
             } else {
-                delete_tip = t("取消安装…", "Cancel Install…");
+                delete_tip = t("取消安装…", "Cancel Install…", "インストールをキャンセル…");
             }
             delete_a = act(move || delete(&n));
         }
@@ -390,7 +449,7 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
     } else if let (Some(op), true) = (op.filter(|op| *op != Op::Start), vm.info.is_some()) {
         // on its way to what was asked. A shutdown is the guest's to do (macOS asks its user
         // first): the screen and Force Off stay at hand
-        (run_icon, run_tip) = ("pause.fill", t("暂停", "Pause"));
+        (run_icon, run_tip) = ("pause.fill", t("暂停", "Pause", "一時停止"));
         if op == Op::Stop {
             let n = name.clone();
             console_a = console(name.clone());
@@ -407,15 +466,15 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         if os_key == "macos" && ip.is_some() && !crate::vms::auto_paired(&name) {
             let n = name.clone();
             if crate::vms::paired(&name) {
-                lead.push(as_view(&button(t("取消远程配对", "Unpair Remote"), move || {
+                lead.push(as_view(&button(t("取消远程配对", "Unpair Remote", "リモートのペアリングを解除"), move || {
                     crate::vms::unpair(&n);
                     render();
                 })));
             } else {
-                lead.push(as_view(&button(t("远程配对…", "Pair for Remote…"), move || {
-                    if let Some((user, password)) = crate::gui::pair_dialog(mtm(), &n) {
+                lead.push(as_view(&button(t("远程配对…", "Pair for Remote…", "リモート用にペアリング…"), move || {
+                    if let Some((user, password)) = macrdp::gui::pair_dialog(mtm(), &n) {
                         if let Err(e) = crate::vms::pair(&n, &user, &password) {
-                            alert(t("没能配对", "Pairing failed"), &format!("{e:#}"), &[t("好", "OK")], None, true);
+                            alert(t("没能配对", "Pairing failed", "ペアリングできませんでした"), &format!("{e:#}"), &[t("好", "OK", "OK")], None, true);
                         }
                     }
                     render();
@@ -428,19 +487,19 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
             // 2026-11-12: "虚拟机界面可以有一个slide？")
             let (n, has_agent) = (name.clone(), str_of(c, "agent").is_some());
             let on = crate::vmwin::peek(&name, "coherence status").and_then(|s| s.get("on").and_then(|v| v.as_bool())).unwrap_or(false);
-            let sw = super::switch(on, move |_| coherence(&n, has_agent));
+            let sw = ui::switch(on, move |_| coherence(&n, has_agent));
             sw.setControlSize(objc2_app_kit::NSControlSize::Small);
-            let tip = t("融合模式：Windows 的每个窗口变成 Mac 桌面上的一个窗口", "Coherence: each of Windows' windows as a window on the Mac's desktop");
+            let tip = t("融合模式：Windows 的每个窗口变成 Mac 桌面上的一个窗口", "Coherence: each of Windows' windows as a window on the Mac's desktop", "コヒーレンス：Windows の各ウインドウがMacのデスクトップ上のウインドウになります");
             sw.setToolTip(Some(&ns(tip)));
-            sw.setAccessibilityLabel(Some(&ns(t("融合模式", "Coherence"))));
-            let l = super::label(t("融合", "Coherence"), 11.0, unsafe { objc2_app_kit::NSFontWeightRegular }, &NSColor::secondaryLabelColor());
+            sw.setAccessibilityLabel(Some(&ns(t("融合模式", "Coherence", "コヒーレンス"))));
+            let l = ui::label(t("融合", "Coherence", "コヒーレンス"), 11.0, unsafe { objc2_app_kit::NSFontWeightRegular }, &NSColor::secondaryLabelColor());
             lead.push(as_view(&hstack(&[&l, &sw], 4.0)));
         }
         // pause: the machine stands still in memory. suspend (where the engine can): its memory
         // goes to a file, the process ends, the next start goes on from there
         let paused = is_paused(info);
         let n = name.clone();
-        (run_icon, run_tip) = if paused { ("play.fill", t("继续", "Resume")) } else { ("pause.fill", t("暂停", "Pause")) };
+        (run_icon, run_tip) = if paused { ("play.fill", t("继续", "Resume", "再開")) } else { ("pause.fill", t("暂停", "Pause", "一時停止")) };
         run_a = act(move || if paused { ask(&n, "resume", Op::Resume) } else { ask(&n, "pause", Op::Pause) });
         if info.get("can_suspend").and_then(|v| v.as_bool()).unwrap_or(false) {
             let n = name.clone();
@@ -448,11 +507,11 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         }
         let n = name.clone();
         stop_a = act(move || stop(&n));
-        let running = if paused { t("已暂停", "Paused") } else { t("运行中", "Running") };
+        let running = if paused { t("已暂停", "Paused", "一時停止中") } else { t("运行中", "Running", "実行中") };
         tint = Some(if paused { NSColor::systemYellowColor() } else { NSColor::systemGreenColor() });
         match ip {
             Some(ip) => format!("{running} · {ip}"),
-            None => format!("{running} · {}", t("还没有地址", "no address yet")),
+            None => format!("{running} · {}", t("还没有地址", "no address yet", "アドレスなし")),
         }
     } else if op == Some(Op::Start) {
         Op::Start.text().to_string()
@@ -478,28 +537,28 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         // suspended: its memory is in a file; Start goes on from there (vm/src/vm.rs SAVED)
         let suspended = vm_dir(&name).join("suspend.vzvmsave").exists();
         if suspended {
-            run_tip = t("继续", "Resume");
+            run_tip = t("继续", "Resume", "再開");
         }
         run_a = act(move || start(&n3));
         let state = if suspended {
-            t("已挂起", "Suspended")
+            t("已挂起", "Suspended", "サスペンド中")
         } else if has_iso {
-            t("已停止 · 插着安装盘", "Stopped · installer attached")
+            t("已停止 · 插着安装盘", "Stopped · installer attached", "停止 · インストーラ接続中")
         } else {
-            t("已停止", "Stopped")
+            t("已停止", "Stopped", "停止")
         };
         state.to_string()
     };
     let mut controls = lead;
     controls.extend([
-        icon_button("doc.on.doc", t("拷贝地址", "Copy Address"), copy_a),
-        icon_button("display", t("控制台", "Console"), console_a),
+        icon_button("doc.on.doc", t("拷贝地址", "Copy Address", "アドレスをコピー"), copy_a),
+        icon_button("display", t("控制台", "Console", "コンソール"), console_a),
         icon_button(run_icon, run_tip, run_a),
-        icon_button("moon.fill", t("挂起", "Suspend"), suspend_a),
-        icon_button("power", t("停止…", "Stop…"), stop_a),
-        icon_button("eject.fill", t("弹出安装盘", "Eject Installer"), eject_a),
-        icon_button("clock.arrow.circlepath", t("快照和克隆…", "Snapshots and Clone…"), snap_a),
-        icon_button("slider.horizontal.3", t("编辑…", "Edit…"), edit_a),
+        icon_button("moon.fill", t("挂起", "Suspend", "サスペンド"), suspend_a),
+        icon_button("power", t("停止…", "Stop…", "停止…"), stop_a),
+        icon_button("eject.fill", t("弹出安装盘", "Eject Installer", "インストーラを取り出す"), eject_a),
+        icon_button("clock.arrow.circlepath", t("快照和克隆…", "Snapshots and Clone…", "スナップショットとクローン…"), snap_a),
+        icon_button("slider.horizontal.3", t("编辑…", "Edit…", "編集…"), edit_a),
         icon_button("trash", delete_tip, delete_a),
     ]);
     let refs: Vec<&NSView> = controls.iter().map(|v| &**v).collect();
@@ -528,13 +587,13 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
 /// The VM program: <state>/bin/hypermac-vm (build.sh installs it, signed with the
 /// virtualization entitlement), else beside this executable.
 fn runner() -> Option<PathBuf> {
-    crate::vms::runner(&super::state())
+    crate::vms::runner(&ui::state())
 }
 
 /// `hypermac-vm ARGS`, waited for (the short commands: clone, snapshot, restore): what it
 /// printed, or what it said went wrong.
 fn vm_cmd(args: &[&str]) -> Result<String, String> {
-    let exe = runner().ok_or_else(|| t("找不到虚拟机程序（hypermac-vm）。", "The VM program (hypermac-vm) is missing.").to_string())?;
+    let exe = runner().ok_or_else(|| t("找不到虚拟机程序（hypermac-vm）。", "The VM program (hypermac-vm) is missing.", "仮想マシンのプログラム（hypermac-vm）が見つかりません。").to_string())?;
     let out = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
@@ -604,11 +663,12 @@ fn coherence(name: &str, has_agent: bool) {
     let install = t(
         "融合模式要在 Windows 里装一个小程序，它告诉 Mac 各个窗口在哪里。已经给这台虚拟机插上光盘 HMAGENT（运行中的虚拟机要重启一次才看得到）：在 Windows 的「此电脑」里打开它，右键 install.cmd →「以管理员身份运行」。装一次就行，之后再点这个按钮。",
         "Coherence needs a small program in Windows that tells the Mac where the windows are. The CD HMAGENT is now plugged into this machine (a running machine sees it after one restart): open it in This PC in Windows, right-click install.cmd and choose Run as administrator. Once is enough; then click this button again.",
+        "コヒーレンスには、Windows に小さなプログラムを入れる必要があります。各ウインドウの位置をMacに伝えるものです。この仮想マシンに CD「HMAGENT」を挿入しました（実行中の仮想マシンでは一度再起動すると見えます）：Windows の「PC」で開き、install.cmd を右クリックして「管理者として実行」を選んでください。インストールは一度だけで、そのあともう一度このボタンをクリックしてください。",
     );
     if !has_agent {
         match vm_cmd(&["agent", name]) {
-            Ok(_) => alert(t("先装一次小程序", "One thing to install first"), install, &[t("好", "OK")], None, false),
-            Err(e) => alert(t("没能执行", "That did not work"), &e, &[t("好", "OK")], None, true),
+            Ok(_) => alert(t("先装一次小程序", "One thing to install first", "先に一度インストールが必要です"), install, &[t("好", "OK", "OK")], None, false),
+            Err(e) => alert(t("没能执行", "That did not work", "実行できませんでした"), &e, &[t("好", "OK", "OK")], None, true),
         };
         return render();
     }
@@ -618,7 +678,7 @@ fn coherence(name: &str, has_agent: bool) {
     match crate::vmwin::request(name, if on { "coherence off" } else { "coherence on" }) {
         Ok(a) => {
             if let Some(e) = str_of(&a, "error") {
-                alert(t("没能执行", "That did not work"), e, &[t("好", "OK")], None, true);
+                alert(t("没能执行", "That did not work", "実行できませんでした"), e, &[t("好", "OK", "OK")], None, true);
             } else if !on {
                 // does the agent answer? (the windows come by themselves when it does) The first
                 // time, macOS asks whether hyperMAC may use the local network: time to answer
@@ -633,19 +693,19 @@ fn coherence(name: &str, has_agent: bool) {
                 }
                 if state != "connected" {
                     let _ = crate::vmwin::request(name, "coherence off");
-                    let text = if zh() {
-                        format!("Windows 里的小程序没有回应。先看这三样：Windows 登录到桌面了吗？macOS 刚才问过「本地网络」权限的话，允许之后再拨一次开关（也可以在「系统设置 → 隐私与安全性 → 本地网络」里打开 hyperMAC）。小程序从没装过的话：{install}")
-                    } else {
-                        format!("The program in Windows does not answer. Three things to check: is Windows logged on to its desktop? If macOS just asked about the local network, allow it and flip the switch again (or turn hyperMAC on in System Settings → Privacy & Security → Local Network). If the program was never installed: {install}")
-                    };
+                    let text = pick(
+                        format!("Windows 里的小程序没有回应。先看这三样：Windows 登录到桌面了吗？macOS 刚才问过「本地网络」权限的话，允许之后再拨一次开关（也可以在「系统设置 → 隐私与安全性 → 本地网络」里打开 hyperMAC）。小程序从没装过的话：{install}"),
+                        format!("The program in Windows does not answer. Three things to check: is Windows logged on to its desktop? If macOS just asked about the local network, allow it and flip the switch again (or turn hyperMAC on in System Settings → Privacy & Security → Local Network). If the program was never installed: {install}"),
+                        format!("Windows 内の小さなプログラムが応答しません。次の3点を確認してください：Windows はデスクトップまでログオンしていますか？ macOS から「ローカルネットワーク」の許可を求められた場合は、許可してからもう一度スイッチを切り替えてください（「システム設定 → プライバシーとセキュリティ → ローカルネットワーク」で hyperMAC をオンにすることもできます）。プログラムを一度もインストールしていない場合：{install}"),
+                    );
                     // (the CD again, in case it was ejected since)
                     let _ = vm_cmd(&["agent", name]);
-                    alert(t("融合模式没能打开", "Coherence did not start"), &text, &[t("好", "OK")], None, true);
+                    alert(t("融合模式没能打开", "Coherence did not start", "コヒーレンスを開始できませんでした"), &text, &[t("好", "OK", "OK")], None, true);
                 }
             }
         }
         Err(e) => {
-            alert(t("没能执行", "That did not work"), &format!("{e:#}"), &[t("好", "OK")], None, true);
+            alert(t("没能执行", "That did not work", "実行できませんでした"), &format!("{e:#}"), &[t("好", "OK", "OK")], None, true);
         }
     }
     render();
@@ -655,7 +715,7 @@ fn start(name: &str) {
     match spawn_detached(&["run", name], &vm_dir(name).join("run.log"), &[]) {
         Ok(()) => mark(name, Op::Start),
         Err(e) => {
-            alert(t("启动失败", "Could not start"), &e.to_string(), &["OK"], None, true);
+            alert(t("启动失败", "Could not start", "起動できませんでした"), &e.to_string(), &["OK"], None, true);
         }
     }
     render();
@@ -665,9 +725,10 @@ fn stop(name: &str) {
     let text = t(
         "「关机」请求虚拟机里的系统关机（macOS 会在虚拟机里弹确认框）。「强制关闭」等于拔电源，没保存的东西会丢。",
         "Shut Down asks the guest system to shut down (macOS shows its confirmation in the guest). Force Off is pulling the plug: unsaved work is lost.",
+        "「シャットダウン」は仮想マシン内のシステムにシャットダウンを求めます（macOS は仮想マシン内で確認を表示します）。「強制終了」は電源を抜くのと同じで、保存していない内容は失われます。",
     );
-    let title = if zh() { format!("停止「{name}」？") } else { format!("Stop “{name}”?") };
-    match alert(&title, text, &[t("关机", "Shut Down"), t("强制关闭", "Force Off"), t("取消", "Cancel")], None, false) {
+    let title = pick(format!("停止「{name}」？"), format!("Stop “{name}”?"), format!("「{name}」を停止しますか？"));
+    match alert(&title, text, &[t("关机", "Shut Down", "シャットダウン"), t("强制关闭", "Force Off", "強制終了"), t("取消", "Cancel", "キャンセル")], None, false) {
         0 => ask(name, "stop", Op::Stop),
         1 => ask(name, "kill", Op::Kill),
         _ => render(),
@@ -675,16 +736,16 @@ fn stop(name: &str) {
 }
 
 fn delete(name: &str) {
-    let title = if zh() { format!("删除「{name}」？") } else { format!("Delete “{name}”?") };
-    let text = t("它的磁盘和所有文件都会删掉，不能恢复。", "Its disk and all its files are removed. This cannot be undone.");
-    if alert(&title, text, &[t("取消", "Cancel"), t("删除", "Delete")], None, true) == 1 {
+    let title = pick(format!("删除「{name}」？"), format!("Delete “{name}”?"), format!("「{name}」を削除しますか？"));
+    let text = t("它的磁盘和所有文件都会删掉，不能恢复。", "Its disk and all its files are removed. This cannot be undone.", "ディスクとすべてのファイルが削除されます。元に戻せません。");
+    if alert(&title, text, &[t("取消", "Cancel", "キャンセル"), t("删除", "Delete", "削除")], None, true) == 1 {
         // still running (a Windows install in progress): off first; its `create` sees the
         // directory gone and stops
         if ctl_request(name, "kill").is_ok() {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         if let Err(e) = std::fs::remove_dir_all(vm_dir(name)) {
-            alert(t("删除失败", "Could not delete"), &e.to_string(), &["OK"], None, true);
+            alert(t("删除失败", "Could not delete", "削除できませんでした"), &e.to_string(), &["OK"], None, true);
         }
     }
     render();
@@ -767,16 +828,16 @@ fn new_vm() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm()),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(super::MAIN_WIDTH, 400.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(ui::MAIN_WIDTH, 400.0)),
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
             NSBackingStoreType::Buffered,
             false,
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&ns(t("新建虚拟机", "New Virtual Machine")));
-    with(|u| window.setDelegate(Some(ProtocolObject::from_ref(&*u.target))));
-    let user: String = crate::account::mac_user().chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(20).collect();
+    window.setTitle(&ns(t("新建虚拟机", "New Virtual Machine", "新規仮想マシン")));
+    ui::own_window(&window);
+    let user: String = macrdp::account::mac_user().chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(20).collect();
     with(|u| {
         u.wizard = Some(Wizard {
             window: window.clone(),
@@ -843,7 +904,7 @@ fn edit_vm(name: &str) {
         w.window.clone()
     });
     if let Some(window) = window {
-        window.setTitle(&ns(&if zh() { format!("编辑「{name}」") } else { format!("Edit “{name}”") }));
+        window.setTitle(&ns(&pick(format!("编辑「{name}」"), format!("Edit “{name}”"), format!("「{name}」を編集"))));
     }
     render_wizard();
 }
@@ -861,7 +922,7 @@ fn snapshots_vm(name: &str) {
         w.window.clone()
     });
     if let Some(window) = window {
-        window.setTitle(&ns(&if zh() { format!("「{name}」的快照和克隆") } else { format!("Snapshots and Clone of “{name}”") }));
+        window.setTitle(&ns(&pick(format!("「{name}」的快照和克隆"), format!("Snapshots and Clone of “{name}”"), format!("「{name}」のスナップショットとクローン"))));
     }
     render_wizard();
 }
@@ -915,20 +976,21 @@ fn step_snapshots(root_stack: &NSStackView, width: f64) {
             let title = if label_.is_empty() { when(*taken) } else { label_.clone() };
             let sub = if label_.is_empty() { None } else { Some(when(*taken)) };
             let (n, i, shown) = (name.clone(), id.clone(), title.clone());
-            let restore = button(t("恢复…", "Restore…"), move || {
-                let q = if zh() { format!("把「{n}」恢复到「{shown}」？") } else { format!("Restore “{n}” to “{shown}”?") };
+            let restore = button(t("恢复…", "Restore…", "復元…"), move || {
+                let q = pick(format!("把「{n}」恢复到「{shown}」？"), format!("Restore “{n}” to “{shown}”?"), format!("「{n}」を「{shown}」に復元しますか？"));
                 let text = t(
                     "虚拟机会回到拍这个快照时的样子，之后的改动都会丢。想留着现在的样子，先拍一个快照。",
                     "The machine goes back to what it was when this snapshot was taken; everything since is lost. To keep what it is now, take a snapshot first.",
+                    "仮想マシンはこのスナップショットを撮った時点の状態に戻り、それ以降の変更はすべて失われます。今の状態を残したい場合は、先にスナップショットを撮ってください。",
                 );
-                if alert(&q, text, &[t("取消", "Cancel"), t("恢复", "Restore")], None, true) == 1 {
+                if alert(&q, text, &[t("取消", "Cancel", "キャンセル"), t("恢复", "Restore", "復元")], None, true) == 1 {
                     snap_do(&["restore", &n, &i]);
                 }
             });
             let (n, i, shown) = (name.clone(), id.clone(), title.clone());
-            let del = button(t("删除…", "Delete…"), move || {
-                let q = if zh() { format!("删除快照「{shown}」？") } else { format!("Delete the snapshot “{shown}”?") };
-                if alert(&q, t("删掉后不能恢复。虚拟机现在的样子不受影响。", "It cannot be brought back. The machine as it is now is not touched."), &[t("取消", "Cancel"), t("删除", "Delete")], None, true) == 1 {
+            let del = button(t("删除…", "Delete…", "削除…"), move || {
+                let q = pick(format!("删除快照「{shown}」？"), format!("Delete the snapshot “{shown}”?"), format!("スナップショット「{shown}」を削除しますか？"));
+                if alert(&q, t("删掉后不能恢复。虚拟机现在的样子不受影响。", "It cannot be brought back. The machine as it is now is not touched.", "削除すると元に戻せません。仮想マシンの現在の状態には影響しません。"), &[t("取消", "Cancel", "キャンセル"), t("删除", "Delete", "削除")], None, true) == 1 {
                     snap_do(&["snapshot-rm", &n, &i]);
                 }
             });
@@ -937,24 +999,25 @@ fn step_snapshots(root_stack: &NSStackView, width: f64) {
         })
         .collect();
     let n = name.clone();
-    let take = button(t("拍快照", "Take Snapshot"), move || {
+    let take = button(t("拍快照", "Take Snapshot", "スナップショットを撮る"), move || {
         save_fields();
         let label_ = wiz(|w| w.label.clone()).unwrap_or_default();
         snap_do(&["snapshot", &n, &label_]);
     });
     let acc = hstack(&[&*text_field("label", &label_, 200.0, false), &*take], 8.0);
-    rows.push(row(Some(("plus.circle.fill", NSColor::systemGreenColor())), t("新快照", "New Snapshot"), Some(t("名字可以不填", "A name is optional")), Some(&acc)));
+    rows.push(row(Some(("plus.circle.fill", NSColor::systemGreenColor())), t("新快照", "New Snapshot", "新しいスナップショット"), Some(t("名字可以不填", "A name is optional", "名前は省略できます")), Some(&acc)));
     section(
         root_stack,
-        t("快照", "SNAPSHOTS"),
+        t("快照", "SNAPSHOTS", "スナップショット"),
         &rows,
         Some(t(
             "快照把停着的虚拟机原样留一份：磁盘、固件设置、TPM。在 APFS 上不额外占空间，之后改动了多少才占多少。删除虚拟机时快照一起删。",
             "A snapshot keeps a stopped machine as it is: its disk, firmware settings and TPM. On APFS it takes no room of its own, only what changes afterwards. Deleting the machine deletes its snapshots.",
+            "スナップショットは、停止中の仮想マシンをそのまま残します：ディスク、ファームウェア設定、TPM。APFS 上では追加の容量を使わず、そのあと変更した分だけ使います。仮想マシンを削除するとスナップショットも削除されます。",
         )),
     );
     let n = name.clone();
-    let go = button(t("克隆", "Clone"), move || {
+    let go = button(t("克隆", "Clone", "クローン"), move || {
         save_fields();
         let new = wiz(|w| w.clone.clone()).unwrap_or_default();
         match vm_cmd(&["clone", &n, &new]) {
@@ -969,17 +1032,18 @@ fn step_snapshots(root_stack: &NSStackView, width: f64) {
     let acc = hstack(&[&*text_field("clone", &clone, 160.0, false), &*go], 8.0);
     section(
         root_stack,
-        t("克隆", "CLONE"),
-        &[row(Some(("plus.square.on.square", NSColor::systemOrangeColor())), t("新虚拟机的名称", "The New Machine's Name"), Some(t("字母、数字、- 和 _", "Letters, digits, - and _")), Some(&acc))],
+        t("克隆", "CLONE", "クローン"),
+        &[row(Some(("plus.square.on.square", NSColor::systemOrangeColor())), t("新虚拟机的名称", "The New Machine's Name", "新しい仮想マシンの名前"), Some(t("字母、数字、- 和 _", "Letters, digits, - and _", "英字、数字、- と _")), Some(&acc))],
         Some(t(
             "克隆是另一台独立的虚拟机：磁盘内容相同，网卡地址是新的。系统里的电脑名和账号还和原来一样，需要的话在克隆里改。",
             "A clone is a machine of its own: the same disk contents, a new network address. The computer name and the accounts inside are still the original's: change them in the clone if that matters.",
+            "クローンは独立した別の仮想マシンです：ディスクの内容は同じで、ネットワークアドレスは新しくなります。システム内のコンピュータ名とアカウントは元のままなので、必要ならクローンで変更してください。",
         )),
     );
     if !note.is_empty() {
         root_stack.addArrangedSubview(&wrapping(&note, 13.0, &NSColor::systemRedColor(), width - 40.0));
     }
-    super::buttons_right(root_stack, None, &[button(t("完成", "Done"), close_wizard)]);
+    ui::buttons_right(root_stack, None, &[button(t("完成", "Done", "完了"), close_wizard)]);
 }
 
 fn step_edit(root_stack: &NSStackView, width: f64) {
@@ -995,24 +1059,24 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
     });
     let size = hstack(&[&*text_field("w", &w_, 60.0, false), &*label("×", 13.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor()), &*text_field("h", &h_, 60.0, false)], 6.0);
     let mut rows = vec![
-        row(None, t("CPU 核数", "CPUs"), None, Some(&text_field("cpus", &cpus, 60.0, false))),
-        row(None, t("内存（GB）", "Memory (GB)"), None, Some(&text_field("mem", &mem, 60.0, false))),
+        row(None, t("CPU 核数", "CPUs", "CPU コア数"), None, Some(&text_field("cpus", &cpus, 60.0, false))),
+        row(None, t("内存（GB）", "Memory (GB)", "メモリ（GB）"), None, Some(&text_field("mem", &mem, 60.0, false))),
         row(
             None,
-            t("磁盘（GB）", "Disk (GB)"),
-            Some(&if zh() { format!("现在 {disk_now} GB；只能调大，调大后要在系统里自己扩展分区") } else { format!("{disk_now} GB now; it only grows, and the system has to extend its partition itself") }),
+            t("磁盘（GB）", "Disk (GB)", "ディスク（GB）"),
+            Some(&pick(format!("现在 {disk_now} GB；只能调大，调大后要在系统里自己扩展分区"), format!("{disk_now} GB now; it only grows, and the system has to extend its partition itself"), format!("現在 {disk_now} GB。大きくすることしかできず、大きくしたらシステム内で自分でパーティションを拡張する必要があります"))),
             Some(&text_field("disk", &disk, 60.0, false)),
         ),
         row(
             None,
-            t("屏幕", "Display"),
-            Some(if bhyve { t("宽 × 高，最大 1920 × 1200", "Width × height, 1920 × 1200 at most") } else { t("宽 × 高", "Width × height") }),
+            t("屏幕", "Display", "ディスプレイ"),
+            Some(if bhyve { t("宽 × 高，最大 1920 × 1200", "Width × height, 1920 × 1200 at most", "幅 × 高さ、最大 1920 × 1200") } else { t("宽 × 高", "Width × height", "幅 × 高さ") }),
             Some(&size),
         ),
         row(
             None,
-            t("桥接到局域网", "Bridged to the LAN"),
-            Some(t("虚拟机在局域网上有自己的地址，别的电脑能直接连", "The VM gets its own LAN address; other computers reach it directly")),
+            t("桥接到局域网", "Bridged to the LAN", "LAN にブリッジ"),
+            Some(t("虚拟机在局域网上有自己的地址，别的电脑能直接连", "The VM gets its own LAN address; other computers reach it directly", "仮想マシンが LAN 上に自分のアドレスを持ち、ほかのコンピュータから直接接続できます")),
             Some(&net),
         ),
     ];
@@ -1022,27 +1086,27 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
             Some(x) => x.clone(),
             None => image.clone(),
         };
-        let title = now.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t("没有插安装盘", "No installer attached").to_string());
-        let choose = button(t("选择…", "Choose…"), || {
+        let title = now.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t("没有插安装盘", "No installer attached", "インストーラなし").to_string());
+        let choose = button(t("选择…", "Choose…", "選択…"), || {
             save_fields();
-            if let Some(p) = choose_file(t("选一个安装盘（.iso）", "Choose an installer (.iso)")) {
+            if let Some(p) = choose_file(t("选一个安装盘（.iso）", "Choose an installer (.iso)", "インストーラ（.iso）を選択")) {
                 wiz(|w| w.iso = Some(Some(p)));
             }
             render_wizard();
         });
-        let eject = button(t("弹出", "Eject"), || {
+        let eject = button(t("弹出", "Eject", "取り出す"), || {
             save_fields();
             wiz(|w| w.iso = Some(None));
             render_wizard();
         });
         eject.setEnabled(now.is_some());
         let acc = hstack(&[&*choose, &*eject], 8.0);
-        rows.push(row(None, t("安装盘", "Installer"), Some(&title), Some(&acc)));
+        rows.push(row(None, t("安装盘", "Installer", "インストーラ"), Some(&title), Some(&acc)));
     }
     rows.push(row(
         None,
-        t("登录后自动启动", "Start at Login"),
-        Some(t("登录这台 Mac 后这台虚拟机自己启动（每次登录一次）", "The VM starts by itself after you log in to this Mac (once per login)")),
+        t("登录后自动启动", "Start at Login", "ログイン時に起動"),
+        Some(t("登录这台 Mac 后这台虚拟机自己启动（每次登录一次）", "The VM starts by itself after you log in to this Mac (once per login)", "このMacにログインすると、この仮想マシンが自動的に起動します（ログインごとに1回）")),
         Some(&switch(autostart, |on| {
             wiz(|w| w.autostart = on);
         })),
@@ -1050,8 +1114,8 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
     if os == Os::Windows && bhyve && (gpu3d_ok() || gpu3d) {
         rows.push(row(
             None,
-            t("3D 加速", "3D Acceleration"),
-            Some(t("Direct3D 11，由 Mac 的显卡来画；分辨率跟着控制台窗口的大小变", "Direct3D 11 on the Mac's GPU; the resolution follows the console window's size")),
+            t("3D 加速", "3D Acceleration", "3D アクセラレーション"),
+            Some(t("Direct3D 11，由 Mac 的显卡来画；分辨率跟着控制台窗口的大小变", "Direct3D 11 on the Mac's GPU; the resolution follows the console window's size", "Direct3D 11、Macの GPU で描画します。解像度はコンソールウインドウのサイズに合わせて変わります")),
             Some(&switch(gpu3d, |on| {
                 wiz(|w| w.gpu3d = on);
             })),
@@ -1063,21 +1127,21 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
             wiz(|w| w.rosetta = on);
             render_wizard();
         });
-        let cp = button(t("拷贝命令", "Copy Command"), || copy(ROSETTA_GUEST.into()));
+        let cp = button(t("拷贝命令", "Copy Command", "コマンドをコピー"), || copy(ROSETTA_GUEST.into()));
         cp.setEnabled(rosetta);
         let acc = hstack(&[&*cp, &*sw], 8.0);
         rows.push(row(
             None,
             "Rosetta",
-            Some(t("虚拟机里能跑 x86-64 的 Linux 程序；那条命令在虚拟机里运行一次", "x86-64 Linux programs run in the VM. Run the command in the VM once")),
+            Some(t("虚拟机里能跑 x86-64 的 Linux 程序；那条命令在虚拟机里运行一次", "x86-64 Linux programs run in the VM. Run the command in the VM once", "仮想マシンで x86-64 の Linux プログラムを実行できます。そのコマンドを仮想マシン内で一度実行してください")),
             Some(&acc),
         ));
     }
-    section(root_stack, t("设置", "SETTINGS"), &rows, Some(t("下次启动时生效。", "Takes effect at the next start.")));
+    section(root_stack, t("设置", "SETTINGS", "設定"), &rows, Some(t("下次启动时生效。", "Takes effect at the next start.", "次回の起動時に反映されます。")));
     if !note.is_empty() {
         root_stack.addArrangedSubview(&wrapping(&note, 13.0, &NSColor::systemRedColor(), width - 40.0));
     }
-    super::buttons_right(root_stack, None, &[button(t("取消", "Cancel"), close_wizard), super::primary(t("保存", "Save"), save_vm)]);
+    ui::buttons_right(root_stack, None, &[button(t("取消", "Cancel", "キャンセル"), close_wizard), ui::primary(t("保存", "Save", "保存"), save_vm)]);
 }
 
 fn save_vm() {
@@ -1086,17 +1150,17 @@ fn save_vm() {
         return;
     };
     let host_cpus = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4);
-    let s = |zh_: &'static str, en: &'static str| t(zh_, en).to_string();
+    let s = |zh_: &'static str, en: &'static str, ja: &'static str| t(zh_, en, ja).to_string();
     let problem = match (cpus.parse::<u64>(), mem.parse::<u64>(), disk.parse::<u64>(), w_.parse::<u64>(), h_.parse::<u64>()) {
-        (Ok(c), ..) if !(1..=host_cpus).contains(&c) => Some(if zh() { format!("CPU 核数要在 1 到 {host_cpus} 之间。") } else { format!("CPUs: 1 to {host_cpus}.") }),
-        (_, Ok(m), ..) if !(1..=512).contains(&m) => Some(s("内存至少 1 GB。", "Memory: 1 GB at least.")),
-        (_, _, Ok(d), ..) if d < disk_now || d > 8192 => Some(s("磁盘只能调大。", "The disk can only grow.")),
-        (_, _, _, Ok(w), Ok(h)) if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) => Some(s("屏幕至少 640 × 480。", "Display: 640 × 480 at least.")),
+        (Ok(c), ..) if !(1..=host_cpus).contains(&c) => Some(pick(format!("CPU 核数要在 1 到 {host_cpus} 之间。"), format!("CPUs: 1 to {host_cpus}."), format!("CPU コア数は 1〜{host_cpus} にしてください。"))),
+        (_, Ok(m), ..) if !(1..=512).contains(&m) => Some(s("内存至少 1 GB。", "Memory: 1 GB at least.", "メモリは 1 GB 以上にしてください。")),
+        (_, _, Ok(d), ..) if d < disk_now || d > 8192 => Some(s("磁盘只能调大。", "The disk can only grow.", "ディスクは大きくすることしかできません。")),
+        (_, _, _, Ok(w), Ok(h)) if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) => Some(s("屏幕至少 640 × 480。", "Display: 640 × 480 at least.", "ディスプレイは 640 × 480 以上にしてください。")),
         (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => None,
-        _ => Some(s("每一项都要填数字。", "Every field takes a number.")),
+        _ => Some(s("每一项都要填数字。", "Every field takes a number.", "すべての項目に数字を入力してください。")),
     };
     // running meanwhile (started from elsewhere)?
-    let problem = problem.or_else(|| ctl_request(&name, "info").is_ok().then(|| s("虚拟机正在运行：先停止它。", "The VM is running: stop it first.")));
+    let problem = problem.or_else(|| ctl_request(&name, "info").is_ok().then(|| s("虚拟机正在运行：先停止它。", "The VM is running: stop it first.", "仮想マシンが実行中です：先に停止してください。")));
     if let Some(p) = problem {
         wiz(|w| w.note = p);
         return render_wizard();
@@ -1151,12 +1215,13 @@ fn save_vm() {
     if gpu3d && !gpu3d_was {
         // the adapter is there from the next start; its driver is the one thing left to the user
         alert(
-            t("3D 加速：还差装一次驱动", "3D acceleration: the driver, once"),
+            t("3D 加速：还差装一次驱动", "3D acceleration: the driver, once", "3D アクセラレーション：あとはドライバのインストールだけ"),
             t(
                 "启动这台虚拟机，在 Windows 的「此电脑」里打开光盘 HMGPU3D，右键 install.cmd →「以管理员身份运行」。装好后画面会闪一下，之后就是 3D 加速的了。装驱动之前 Windows 照常用原来的显示方式。",
                 "Start the machine; in Windows open the CD HMGPU3D in This PC, right-click install.cmd and choose Run as administrator. The screen blinks once and is 3D accelerated from then on. Until the driver is in, Windows shows its picture as before.",
+                "この仮想マシンを起動し、Windows の「PC」で CD「HMGPU3D」を開いて、install.cmd を右クリックし「管理者として実行」を選んでください。インストールすると画面が一度点滅し、以後は 3D アクセラレーションが有効になります。ドライバを入れるまでは、Windows は今までどおりの表示方式で動きます。",
             ),
-            &[t("好", "OK")],
+            &[t("好", "OK", "OK")],
             None,
             false,
         );
@@ -1166,16 +1231,11 @@ fn save_vm() {
 /// Rebuild the wizard's window for its current step.
 fn render_wizard() {
     let Some(window) = wiz(|w| w.window.clone()) else { return };
-    with(|u| {
-        u.wizard_actions.clear();
-        u.binding_wizard = true;
-    });
-    let root = super::vstack(&[], 12.0);
+    let root = ui::vstack(&[], 12.0);
     root.setEdgeInsets(NSEdgeInsets { top: 16.0, left: 20.0, bottom: 16.0, right: 20.0 });
     root.setDistribution(NSStackViewDistribution::Fill);
-    wizard_page(&root, super::MAIN_WIDTH);
-    with(|u| u.binding_wizard = false);
-    super::set_content(&window, &root, super::MAIN_WIDTH);
+    ui::own_bind(|| wizard_page(&root, ui::MAIN_WIDTH));
+    ui::set_content(&window, &root, ui::MAIN_WIDTH);
 }
 
 /// Cancel, or Create went off: close the wizard's window (which ends the wizard: `wizard_closed`).
@@ -1189,7 +1249,7 @@ pub fn close_wizard() {
 /// show the list as it is now (a VM just created is in it).
 pub fn wizard_closed() {
     if with(|u| u.wizard.take()).is_some() {
-        with(|u| u.wizard_actions.clear());
+        ui::own_clear();
         render();
     }
 }
@@ -1248,11 +1308,11 @@ fn wizard_page(root_stack: &NSStackView, width: f64) {
     }
     let (n, what) = match step {
         Step::Edit | Step::Snapshots => unreachable!(),
-        Step::Os => (1, t("选择系统", "Choose the system")),
-        Step::Image => (2, t("选择安装映像", "Choose the installer")),
-        Step::Settings => (3, t("设置", "Settings")),
+        Step::Os => (1, t("选择系统", "Choose the system", "システムを選択")),
+        Step::Image => (2, t("选择安装映像", "Choose the installer", "インストーラを選択")),
+        Step::Settings => (3, t("设置", "Settings", "設定")),
     };
-    let title = if zh() { format!("新建虚拟机 · 第 {n} 步，共 3 步：{what}") } else { format!("New Virtual Machine · step {n} of 3: {what}") };
+    let title = pick(format!("新建虚拟机 · 第 {n} 步，共 3 步：{what}"), format!("New Virtual Machine · step {n} of 3: {what}"), format!("新規仮想マシン · ステップ {n}/3：{what}"));
     let h = label(&title, 15.0, unsafe { NSFontWeightMedium }, &NSColor::labelColor());
     root_stack.addArrangedSubview(&h);
     match step {
@@ -1284,8 +1344,8 @@ fn step_os(root_stack: &NSStackView) {
         row(
             Some(("apple.logo", NSColor::systemGrayColor())),
             "macOS",
-            Some(t("用 .ipsw 恢复映像全自动安装，10–20 分钟", "Installs by itself from a .ipsw restore image, 10–20 minutes")),
-            Some(&button(t("选择", "Choose"), choose(Os::Mac))),
+            Some(t("用 .ipsw 恢复映像全自动安装，10–20 分钟", "Installs by itself from a .ipsw restore image, 10–20 minutes", ".ipsw 復元イメージから全自動でインストール、10〜20分")),
+            Some(&button(t("选择", "Choose", "選択"), choose(Os::Mac))),
         ),
         row(
             Some(("os.windows", NSColor::systemBlueColor())),
@@ -1293,14 +1353,15 @@ fn step_os(root_stack: &NSStackView) {
             Some(t(
                 "用微软的 ARM64 .iso，在「控制台」里安装，或者无人值守装到桌面",
                 "From Microsoft's ARM64 .iso: install in the Console, or unattended to the desktop",
+                "Microsoft の ARM64 .iso から：「コンソール」でインストール、または無人でデスクトップまでインストール",
             )),
-            Some(&button(t("选择", "Choose"), choose(Os::Windows))),
+            Some(&button(t("选择", "Choose", "選択"), choose(Os::Windows))),
         ),
         row(
             Some(("os.linux", NSColor::systemOrangeColor())),
             "Linux",
-            Some(t("从 arm64 安装盘 .iso 启动，在「控制台」里安装", "Boots an arm64 installer .iso: install it in the Console")),
-            Some(&button(t("选择", "Choose"), choose(Os::Linux))),
+            Some(t("从 arm64 安装盘 .iso 启动，在「控制台」里安装", "Boots an arm64 installer .iso: install it in the Console", "arm64 インストーラの .iso から起動し、「コンソール」でインストール")),
+            Some(&button(t("选择", "Choose", "選択"), choose(Os::Linux))),
         ),
     ];
     let mut rows = rows;
@@ -1309,18 +1370,18 @@ fn step_os(root_stack: &NSStackView) {
         rows.push(row(
             Some(("os.freebsd", NSColor::systemRedColor())),
             "FreeBSD",
-            Some(t("从 arm64 安装盘 .iso 启动，在「控制台」里安装（跑在 bhyve 上）", "Boots an arm64 installer .iso: install it in the Console (runs on bhyve)")),
-            Some(&button(t("选择", "Choose"), choose(Os::FreeBsd))),
+            Some(t("从 arm64 安装盘 .iso 启动，在「控制台」里安装（跑在 bhyve 上）", "Boots an arm64 installer .iso: install it in the Console (runs on bhyve)", "arm64 インストーラの .iso から起動し、「コンソール」でインストール（bhyve で動作）")),
+            Some(&button(t("选择", "Choose", "選択"), choose(Os::FreeBsd))),
         ));
     }
-    section(root_stack, t("系统", "SYSTEM"), &rows, None);
-    super::buttons_right(root_stack, None, &[button(t("取消", "Cancel"), close_wizard)]);
+    section(root_stack, t("系统", "SYSTEM", "システム"), &rows, None);
+    ui::buttons_right(root_stack, None, &[button(t("取消", "Cancel", "キャンセル"), close_wizard)]);
 }
 
 /// Folders looked in for installers: hyperMAC's iso folders and Downloads.
 fn image_dirs() -> Vec<PathBuf> {
     // the storage folder's iso/ (vms.rs `storage`), the state folder's from before that setting
-    let mut dirs = vec![storage().join("iso"), super::state().join("iso")];
+    let mut dirs = vec![storage().join("iso"), ui::state().join("iso")];
     // an older setup: vms is a link to another disk, its iso folder beside them
     if let Some(p) = std::fs::canonicalize(guests_dir()).ok().and_then(|v| v.parent().map(|p| p.join("iso"))) {
         dirs.push(p);
@@ -1396,7 +1457,7 @@ fn step_image(root_stack: &NSStackView, os: Os, width: f64) {
         .map(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let sub = format!("{} · {}", p.parent().map(|d| d.display().to_string()).unwrap_or_default(), size_text(p));
-            row(None, &name, Some(&sub), Some(&button(t("用这个", "Use This"), pick(p.clone()))))
+            row(None, &name, Some(&sub), Some(&button(t("用这个", "Use This", "これを使う"), pick(p.clone()))))
         })
         .collect();
     let mut rows = rows;
@@ -1406,9 +1467,9 @@ fn step_image(root_stack: &NSStackView, os: Os, width: f64) {
             0,
             row(
                 Some(("arrow.down.circle.fill", NSColor::systemBlueColor())),
-                t("从苹果下载最新的 macOS", "Download the newest macOS from Apple"),
-                Some(t("这台 Mac 能跑的最新版，20 多 GB，存到存储位置的 iso 文件夹", "The newest this Mac can run, over 20 GB, kept in the storage folder's iso")),
-                Some(&button(t("用这个", "Use This"), pick(PathBuf::from("latest")))),
+                t("从苹果下载最新的 macOS", "Download the newest macOS from Apple", "Apple から最新の macOS をダウンロード"),
+                Some(t("这台 Mac 能跑的最新版，20 多 GB，存到存储位置的 iso 文件夹", "The newest this Mac can run, over 20 GB, kept in the storage folder's iso", "このMacで動く最新版、20 GB 以上。保存場所の iso フォルダに保存されます")),
+                Some(&button(t("用这个", "Use This", "これを使う"), pick(PathBuf::from("latest")))),
             ),
         );
     }
@@ -1417,12 +1478,13 @@ fn step_image(root_stack: &NSStackView, os: Os, width: f64) {
         // and checks that it is one); the file lands in Downloads, where this list looks
         rows.push(row(
             Some(("arrow.down.circle.fill", NSColor::systemBlueColor())),
-            t("从微软下载 Windows 11 ARM64", "Get Windows 11 ARM64 from Microsoft"),
+            t("从微软下载 Windows 11 ARM64", "Get Windows 11 ARM64 from Microsoft", "Microsoft から Windows 11 ARM64 を入手"),
             Some(t(
                 "打开微软的下载页（约 5 GB）。下到「下载」文件夹后会自己出现在这里",
                 "Opens Microsoft's page. The ISO (about 5 GB) shows up here once it is in Downloads",
+                "Microsoft のダウンロードページを開きます（約 5 GB）。「ダウンロード」フォルダに入ると、自動的にここに表示されます",
             )),
-            Some(&button(t("打开网页", "Open the Page"), || {
+            Some(&button(t("打开网页", "Open the Page", "ページを開く"), || {
                 let _ = std::process::Command::new("/usr/bin/open").arg(WINDOWS_PAGE).status();
             })),
         ));
@@ -1431,40 +1493,44 @@ fn step_image(root_stack: &NSStackView, os: Os, width: f64) {
         Os::Mac => t(
             "也可以用自己的恢复映像（.ipsw，ipsw.me 上有各个版本）；版本不能比这台 Mac 新。",
             "Or use a restore image of your own (.ipsw; ipsw.me has every version); not newer than this Mac's macOS.",
+            "自分の復元イメージ（.ipsw。ipsw.me に各バージョンがあります）も使えます。このMacより新しいバージョンは使えません。",
         ),
         Os::Windows => t(
             "在微软官网下载「Windows 11 ARM64」的 ISO（任何语言都行，装好的系统用 ISO 的语言）。Windows 10 ARM64 的 ISO 也能装。",
             "Download Microsoft's “Windows 11 ARM64” ISO (any language: the system gets the ISO's). A Windows 10 ARM64 ISO installs too.",
+            "Microsoft の公式サイトで「Windows 11 ARM64」の ISO をダウンロードしてください（どの言語でも可。インストールされるシステムは ISO の言語になります）。Windows 10 ARM64 の ISO もインストールできます。",
         ),
         Os::Linux => t(
             "各发行版的 arm64（aarch64）安装盘：Fedora、Debian、Ubuntu 等。",
             "A distribution's arm64 (aarch64) installer: Fedora, Debian, Ubuntu, …",
+            "各ディストリビューションの arm64（aarch64）インストーラ：Fedora、Debian、Ubuntu など。",
         ),
         Os::FreeBsd => t(
             "在 download.freebsd.org 下载 arm64 aarch64 的 disc1.iso（或 bootonly.iso）。",
             "From download.freebsd.org: the arm64 aarch64 disc1.iso (or bootonly.iso).",
+            "download.freebsd.org から arm64 aarch64 の disc1.iso（または bootonly.iso）をダウンロードしてください。",
         ),
     };
     if list.is_empty() && os != Os::Mac && os != Os::Windows {
         let where_ = image_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("、");
-        let text = if zh() { format!("在 {where_} 里没找到 {} 的安装映像。{hint}", os_name(os)) } else { format!("No {} installer in {where_}. {hint}", os_name(os)) };
+        let text = macrdp::gui::pick(format!("在 {where_} 里没找到 {} 的安装映像。{hint}", os_name(os)), format!("No {} installer in {where_}. {hint}", os_name(os)), format!("{where_} に {} のインストーラが見つかりません。{hint}", os_name(os)));
         root_stack.addArrangedSubview(&wrapping(&text, 13.0, &NSColor::secondaryLabelColor(), width - 40.0));
     } else {
-        section(root_stack, if list.is_empty() { t("安装映像", "INSTALLER") } else { t("找到的映像", "INSTALLERS FOUND") }, &rows, Some(hint));
+        section(root_stack, if list.is_empty() { t("安装映像", "INSTALLER", "インストーラ") } else { t("找到的映像", "INSTALLERS FOUND", "見つかったインストーラ") }, &rows, Some(hint));
     }
-    super::buttons_right(
+    ui::buttons_right(
         root_stack,
-        Some(as_view(&button(t("上一步", "Back"), || go_step(Step::Os)))),
-        &[button(t("取消", "Cancel"), close_wizard), button(t("其他文件…", "Other File…"), move || other_image(os))],
+        Some(as_view(&button(t("上一步", "Back", "戻る"), || go_step(Step::Os)))),
+        &[button(t("取消", "Cancel", "キャンセル"), close_wizard), button(t("其他文件…", "Other File…", "ほかのファイル…"), move || other_image(os))],
     );
 }
 
 fn other_image(os: Os) {
     let Some(path) = choose_file(match os {
-        Os::Mac => t("选一个 macOS 恢复映像（.ipsw）", "Choose a macOS restore image (.ipsw)"),
-        Os::Windows => t("选 Windows 11 或 10 ARM64 的 .iso", "Choose the Windows 11 or 10 ARM64 .iso"),
-        Os::Linux => t("选一个 Linux arm64 安装盘（.iso）", "Choose a Linux arm64 installer (.iso)"),
-        Os::FreeBsd => t("选一个 FreeBSD arm64 安装盘（.iso）", "Choose a FreeBSD arm64 installer (.iso)"),
+        Os::Mac => t("选一个 macOS 恢复映像（.ipsw）", "Choose a macOS restore image (.ipsw)", "macOS の復元イメージ（.ipsw）を選択"),
+        Os::Windows => t("选 Windows 11 或 10 ARM64 的 .iso", "Choose the Windows 11 or 10 ARM64 .iso", "Windows 11 または 10 ARM64 の .iso を選択"),
+        Os::Linux => t("选一个 Linux arm64 安装盘（.iso）", "Choose a Linux arm64 installer (.iso)", "Linux arm64 のインストーラ（.iso）を選択"),
+        Os::FreeBsd => t("选一个 FreeBSD arm64 安装盘（.iso）", "Choose a FreeBSD arm64 installer (.iso)", "FreeBSD arm64 のインストーラ（.iso）を選択"),
     }) else {
         return;
     };
@@ -1472,8 +1538,8 @@ fn other_image(os: Os) {
     let ok = if os == Os::Mac { lower.ends_with(".ipsw") } else { lower.ends_with(".iso") };
     if !ok {
         alert(
-            t("不是这种映像", "Not that kind of image"),
-            if os == Os::Mac { t("要 .ipsw。", "It takes .ipsw.") } else { t("要 .iso。", "It takes .iso.") },
+            t("不是这种映像", "Not that kind of image", "この種類のイメージではありません"),
+            if os == Os::Mac { t("要 .ipsw。", "It takes .ipsw.", ".ipsw が必要です。") } else { t("要 .iso。", "It takes .iso.", ".iso が必要です。") },
             &["OK"],
             None,
             true,
@@ -1560,37 +1626,37 @@ fn step_settings(root_stack: &NSStackView, os: Os, width: f64) {
         return;
     };
     let image_name = image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let image_name = if os == Os::Mac && image_name == "latest" { t("从苹果下载最新的 macOS", "The newest macOS, downloaded from Apple").to_string() } else { image_name };
+    let image_name = if os == Os::Mac && image_name == "latest" { t("从苹果下载最新的 macOS", "The newest macOS, downloaded from Apple", "Apple からダウンロードする最新の macOS").to_string() } else { image_name };
     let net = switch(bridged, |on| {
         wiz(|w| w.bridged = on);
     });
     let mut rows = vec![
-        row(None, t("名称", "Name"), Some(t("字母、数字、- 和 _", "Letters, digits, - and _")), Some(&text_field("name", &name, 160.0, false))),
-        row(None, t("CPU 核数", "CPUs"), None, Some(&text_field("cpus", &cpus, 60.0, false))),
-        row(None, t("内存（GB）", "Memory (GB)"), None, Some(&text_field("mem", &mem, 60.0, false))),
+        row(None, t("名称", "Name", "名前"), Some(t("字母、数字、- 和 _", "Letters, digits, - and _", "英字、数字、- と _")), Some(&text_field("name", &name, 160.0, false))),
+        row(None, t("CPU 核数", "CPUs", "CPU コア数"), None, Some(&text_field("cpus", &cpus, 60.0, false))),
+        row(None, t("内存（GB）", "Memory (GB)", "メモリ（GB）"), None, Some(&text_field("mem", &mem, 60.0, false))),
         row(
             None,
-            t("磁盘（GB）", "Disk (GB)"),
-            Some(t("稀疏文件：用多少占多少", "Sparse: takes only what is used")),
+            t("磁盘（GB）", "Disk (GB)", "ディスク（GB）"),
+            Some(t("稀疏文件：用多少占多少", "Sparse: takes only what is used", "スパースファイル：使った分だけ容量を使います")),
             Some(&text_field("disk", &disk, 60.0, false)),
         ),
         row(
             None,
-            t("桥接到局域网", "Bridged to the LAN"),
-            Some(t("虚拟机在局域网上有自己的地址，别的电脑能直接连", "The VM gets its own LAN address; other computers reach it directly")),
+            t("桥接到局域网", "Bridged to the LAN", "LAN にブリッジ"),
+            Some(t("虚拟机在局域网上有自己的地址，别的电脑能直接连", "The VM gets its own LAN address; other computers reach it directly", "仮想マシンが LAN 上に自分のアドレスを持ち、ほかのコンピュータから直接接続できます")),
             Some(&net),
         ),
-        row(None, t("安装映像", "Installer"), Some(&image_name), None),
+        row(None, t("安装映像", "Installer", "インストーラ"), Some(&image_name), None),
     ];
     if os == Os::Mac {
-        rows.push(row(None, t("安装", "Install"), Some(t("创建后自动安装 macOS，10–20 分钟", "macOS installs by itself after Create, 10–20 minutes")), None));
+        rows.push(row(None, t("安装", "Install", "インストール"), Some(t("创建后自动安装 macOS，10–20 分钟", "macOS installs by itself after Create, 10–20 minutes", "作成後に macOS が自動でインストールされます、10〜20分")), None));
     }
     if os == Os::Linux && rosetta_ok() {
         let on = wiz(|w| w.rosetta).unwrap_or(false);
         rows.push(row(
             None,
             "Rosetta",
-            Some(t("虚拟机里能跑 x86-64 的 Linux 程序；装好后到「编辑…」里拷贝一条命令", "x86-64 Linux programs run in the VM; Edit… has the guest's command")),
+            Some(t("虚拟机里能跑 x86-64 的 Linux 程序；装好后到「编辑…」里拷贝一条命令", "x86-64 Linux programs run in the VM; Edit… has the guest's command", "仮想マシンで x86-64 の Linux プログラムを実行できます。インストール後「編集…」でコマンドをコピーしてください")),
             Some(&switch(on, |on| {
                 wiz(|w| w.rosetta = on);
             })),
@@ -1600,17 +1666,17 @@ fn step_settings(root_stack: &NSStackView, os: Os, width: f64) {
         let on = wiz(|w| w.gpu3d).unwrap_or(false);
         rows.push(row(
             None,
-            t("3D 加速", "3D Acceleration"),
-            Some(t("Direct3D 11，由 Mac 的显卡来画；驱动随安装自动装上", "Direct3D 11, drawn by the Mac's GPU; the driver goes in with the install")),
+            t("3D 加速", "3D Acceleration", "3D アクセラレーション"),
+            Some(t("Direct3D 11，由 Mac 的显卡来画；驱动随安装自动装上", "Direct3D 11, drawn by the Mac's GPU; the driver goes in with the install", "Direct3D 11、Macの GPU で描画します。ドライバはインストール時に自動で入ります")),
             Some(&switch(on, |on| {
                 wiz(|w| w.gpu3d = on);
             })),
         ));
     }
     if os == Os::Linux || os == Os::FreeBsd {
-        rows.push(row(None, t("安装", "Install"), Some(t("创建后点「启动」，在「控制台」里装系统", "After Create: Start it and install in the Console")), None));
+        rows.push(row(None, t("安装", "Install", "インストール"), Some(t("创建后点「启动」，在「控制台」里装系统", "After Create: Start it and install in the Console", "作成後「起動」をクリックし、「コンソール」でシステムをインストール")), None));
     }
-    section(root_stack, t("虚拟机", "VIRTUAL MACHINE"), &rows, None);
+    section(root_stack, t("虚拟机", "VIRTUAL MACHINE", "仮想マシン"), &rows, None);
 
     if os == Os::Windows {
         // by hand in the Console (the default, user 2026-11-11), or by itself; the old engine
@@ -1625,25 +1691,26 @@ fn step_settings(root_stack: &NSStackView, os: Os, width: f64) {
             });
             install.push(row(
                 Some(("wand.and.stars", NSColor::systemPurpleColor())),
-                t("无人值守安装", "Unattended install"),
-                Some(t("自己装到桌面，约 10 分钟；关掉就在「控制台」里手动装", "Installs to the desktop by itself, about 10 minutes; off: install by hand in the Console")),
+                t("无人值守安装", "Unattended install", "無人インストール"),
+                Some(t("自己装到桌面，约 10 分钟；关掉就在「控制台」里手动装", "Installs to the desktop by itself, about 10 minutes; off: install by hand in the Console", "デスクトップまで自動でインストール、約10分。オフにすると「コンソール」で手動インストール")),
                 Some(&sw),
             ));
         }
         if unattended {
-            install.push(row(Some(("person.fill", NSColor::systemBlueColor())), t("用户名", "User name"), Some(t("管理员账号，自动登录", "An administrator, logged on automatically")), Some(&text_field("user", &user, 160.0, false))));
-            install.push(row(Some(("key.fill", NSColor::systemOrangeColor())), t("密码", "Password"), Some(t("远程桌面（RDP）登录用", "For Remote Desktop (RDP) logons")), Some(&text_field("password", &password, 160.0, true))));
+            install.push(row(Some(("person.fill", NSColor::systemBlueColor())), t("用户名", "User name", "ユーザ名"), Some(t("管理员账号，自动登录", "An administrator, logged on automatically", "管理者アカウント、自動ログオン")), Some(&text_field("user", &user, 160.0, false))));
+            install.push(row(Some(("key.fill", NSColor::systemOrangeColor())), t("密码", "Password", "パスワード"), Some(t("远程桌面（RDP）登录用", "For Remote Desktop (RDP) logons", "リモートデスクトップ（RDP）のログオン用")), Some(&text_field("password", &password, 160.0, true))));
         }
         section(
             root_stack,
-            t("安装 Windows", "INSTALLING WINDOWS"),
+            t("安装 Windows", "INSTALLING WINDOWS", "Windows のインストール"),
             &install,
             Some(if unattended {
-                t("语言跟随 ISO，电脑名用虚拟机的名字，装 Pro 版。", "The language is the ISO's, the computer name the VM's; the Pro edition goes in.")
+                t("语言跟随 ISO，电脑名用虚拟机的名字，装 Pro 版。", "The language is the ISO's, the computer name the VM's; the Pro edition goes in.", "言語は ISO に従い、コンピュータ名は仮想マシンの名前、Pro エディションをインストールします。")
             } else {
                 t(
                     "创建后点「启动」，再点「控制台」，像在真机上一样安装。硬件检查（TPM、安全启动）已经替你关掉，网卡驱动会自动装上。装完后关机，点「弹出安装盘」。",
                     "After Create: Start it, open the Console and install as on a real PC. The hardware checks (TPM, Secure Boot) are switched off for you and the network driver goes in by itself. When done, shut down and click Eject Installer.",
+                    "作成後「起動」をクリックし、「コンソール」を開いて実機と同じようにインストールしてください。ハードウェアチェック（TPM、セキュアブート）はオフにしてあり、ネットワークドライバは自動で入ります。終わったらシャットダウンして「インストーラを取り出す」をクリックしてください。",
                 )
             }),
         );
@@ -1652,17 +1719,17 @@ fn step_settings(root_stack: &NSStackView, os: Os, width: f64) {
                 Some(p) => (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p.parent().map(|d| d.display().to_string()).unwrap_or_default()),
                 // (the old engine's install wants the file at hand)
                 None if bhyve_ok() => (
-                    t("virtio-win.iso：创建时自动下载", "virtio-win.iso: downloaded at Create").to_string(),
-                    t("网卡驱动，约 840 MB，来自 fedorapeople.org", "The network driver, about 840 MB, from fedorapeople.org").to_string(),
+                    t("virtio-win.iso：创建时自动下载", "virtio-win.iso: downloaded at Create", "virtio-win.iso：作成時に自動ダウンロード").to_string(),
+                    t("网卡驱动，约 840 MB，来自 fedorapeople.org", "The network driver, about 840 MB, from fedorapeople.org", "ネットワークドライバ、約 840 MB、fedorapeople.org から").to_string(),
                 ),
                 None => (
-                    t("没找到 virtio-win.iso", "virtio-win.iso not found").to_string(),
-                    t("网卡和显卡的驱动：在 fedorapeople.org 下载 virtio-win.iso", "Drivers for the NIC and graphics: download virtio-win.iso from fedorapeople.org").to_string(),
+                    t("没找到 virtio-win.iso", "virtio-win.iso not found", "virtio-win.iso が見つかりません").to_string(),
+                    t("网卡和显卡的驱动：在 fedorapeople.org 下载 virtio-win.iso", "Drivers for the NIC and graphics: download virtio-win.iso from fedorapeople.org", "ネットワークとグラフィックスのドライバ：fedorapeople.org から virtio-win.iso をダウンロードしてください").to_string(),
                 ),
             };
-            let b = button(t("选择…", "Choose…"), || {
+            let b = button(t("选择…", "Choose…", "選択…"), || {
                 save_fields();
-                if let Some(p) = choose_file(t("选 virtio-win.iso", "Choose virtio-win.iso")) {
+                if let Some(p) = choose_file(t("选 virtio-win.iso", "Choose virtio-win.iso", "virtio-win.iso を選択")) {
                     wiz(|w| w.virtio = Some(p));
                 }
                 render_wizard();
@@ -1671,13 +1738,13 @@ fn step_settings(root_stack: &NSStackView, os: Os, width: f64) {
             row(Some(("shippingbox.fill", color)), &title, Some(&sub), Some(&b))
         };
         let wim = if wimlib_ok() {
-            row(Some(("checkmark.circle.fill", NSColor::systemGreenColor())), "wimlib", Some(t("拆分 install.wim 用，已安装", "Splits install.wim; installed")), None)
+            row(Some(("checkmark.circle.fill", NSColor::systemGreenColor())), "wimlib", Some(t("拆分 install.wim 用，已安装", "Splits install.wim; installed", "install.wim の分割用、インストール済み")), None)
         } else {
-            let b = button(t("拷贝命令", "Copy Command"), || copy("brew install wimlib".into()));
+            let b = button(t("拷贝命令", "Copy Command", "コマンドをコピー"), || copy("brew install wimlib".into()));
             row(
                 Some(("exclamationmark.triangle.fill", NSColor::systemRedColor())),
-                t("缺 wimlib", "wimlib is missing"),
-                Some(t("在终端运行 brew install wimlib，再回来", "Run brew install wimlib in Terminal, then come back")),
+                t("缺 wimlib", "wimlib is missing", "wimlib がありません"),
+                Some(t("在终端运行 brew install wimlib，再回来", "Run brew install wimlib in Terminal, then come back", "ターミナルで brew install wimlib を実行してから戻ってください")),
                 Some(&b),
             )
         };
@@ -1685,20 +1752,20 @@ fn step_settings(root_stack: &NSStackView, os: Os, width: f64) {
         if !bhyve_ok() && !efiprobe_ok() {
             need.push(row(
                 Some(("exclamationmark.triangle.fill", NSColor::systemRedColor())),
-                t("缺 efiprobe.efi", "efiprobe.efi is missing"),
-                Some(t("重新运行 build.sh 安装它", "Run build.sh again to install it")),
+                t("缺 efiprobe.efi", "efiprobe.efi is missing", "efiprobe.efi がありません"),
+                Some(t("重新运行 build.sh 安装它", "Run build.sh again to install it", "build.sh をもう一度実行してインストールしてください")),
                 None,
             ));
         }
-        section(root_stack, t("安装需要", "THE INSTALL NEEDS"), &need, None);
+        section(root_stack, t("安装需要", "THE INSTALL NEEDS", "インストールに必要なもの"), &need, None);
     }
     if !note.is_empty() {
         root_stack.addArrangedSubview(&wrapping(&note, 13.0, &NSColor::systemRedColor(), width - 40.0));
     }
-    super::buttons_right(
+    ui::buttons_right(
         root_stack,
-        Some(as_view(&button(t("上一步", "Back"), || go_step(Step::Image)))),
-        &[button(t("取消", "Cancel"), close_wizard), super::primary(t("创建", "Create"), create_vm)],
+        Some(as_view(&button(t("上一步", "Back", "戻る"), || go_step(Step::Image)))),
+        &[button(t("取消", "Cancel", "キャンセル"), close_wizard), ui::primary(t("创建", "Create", "作成"), create_vm)],
     );
 }
 
@@ -1765,17 +1832,17 @@ fn create_vm() {
 /// What is wrong with the wizard's answers, in words.
 #[allow(clippy::too_many_arguments)]
 fn check(os: Os, image: &Option<PathBuf>, virtio: &Option<PathBuf>, name: &str, cpus: &str, mem: &str, disk: &str, user: &str, password: &str) -> Result<(), String> {
-    let s = |zh_: &'static str, en: &'static str| t(zh_, en).to_string();
+    let s = |zh_: &'static str, en: &'static str, ja: &'static str| t(zh_, en, ja).to_string();
     // ("latest": macOS downloaded from Apple, vm/src/vm.rs)
     let from_apple = os == Os::Mac && image.as_ref().is_some_and(|p| p.as_os_str() == "latest");
     if !from_apple && image.as_ref().is_none_or(|p| !p.exists()) {
-        return Err(s("安装映像不见了：点「上一步」重新选。", "The installer is gone: go Back and choose it again."));
+        return Err(s("安装映像不见了：点「上一步」重新选。", "The installer is gone: go Back and choose it again.", "インストーラが見つかりません：「戻る」をクリックして選び直してください。"));
     }
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(s("名称只能用字母、数字、- 和 _。", "The name takes letters, digits, - and _ only."));
+        return Err(s("名称只能用字母、数字、- 和 _。", "The name takes letters, digits, - and _ only.", "名前には英字、数字、- と _ だけ使えます。"));
     }
     if vm_dir(name).exists() {
-        return Err(s("已经有这个名字的虚拟机了。", "A VM of that name exists."));
+        return Err(s("已经有这个名字的虚拟机了。", "A VM of that name exists.", "その名前の仮想マシンはすでにあります。"));
     }
     let host_cpus = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4);
     let (min_mem, min_disk) = match os {
@@ -1785,36 +1852,36 @@ fn check(os: Os, image: &Option<PathBuf>, virtio: &Option<PathBuf>, name: &str, 
     };
     match cpus.parse::<u64>() {
         Ok(n) if (1..=host_cpus).contains(&n) => {}
-        _ => return Err(if zh() { format!("CPU 核数要在 1 到 {host_cpus} 之间。") } else { format!("CPUs: 1 to {host_cpus}.") }),
+        _ => return Err(pick(format!("CPU 核数要在 1 到 {host_cpus} 之间。"), format!("CPUs: 1 to {host_cpus}."), format!("CPU コア数は 1〜{host_cpus} にしてください。"))),
     }
     match mem.parse::<u64>() {
         Ok(n) if (min_mem..=512).contains(&n) => {}
-        _ => return Err(if zh() { format!("内存至少 {min_mem} GB。") } else { format!("Memory: {min_mem} GB at least.") }),
+        _ => return Err(pick(format!("内存至少 {min_mem} GB。"), format!("Memory: {min_mem} GB at least."), format!("メモリは {min_mem} GB 以上にしてください。"))),
     }
     match disk.parse::<u64>() {
         Ok(n) if (min_disk..=8192).contains(&n) => {}
-        _ => return Err(if zh() { format!("磁盘至少 {min_disk} GB。") } else { format!("Disk: {min_disk} GB at least.") }),
+        _ => return Err(pick(format!("磁盘至少 {min_disk} GB。"), format!("Disk: {min_disk} GB at least."), format!("ディスクは {min_disk} GB 以上にしてください。"))),
     }
     if os == Os::Windows {
         let user_ok = !user.is_empty() && user.len() <= 20 && user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !user.eq_ignore_ascii_case("administrator");
         if !user_ok {
-            return Err(s("用户名只能用字母、数字、- _ .，最多 20 个，不能是 Administrator。", "User name: letters, digits, - _ . only, 20 at most, not Administrator."));
+            return Err(s("用户名只能用字母、数字、- _ .，最多 20 个，不能是 Administrator。", "User name: letters, digits, - _ . only, 20 at most, not Administrator.", "ユーザ名には英字、数字、- _ . だけ使えます。20文字まで、Administrator は使えません。"));
         }
         if password.is_empty() {
-            return Err(s("要设一个密码：远程桌面登录要用。", "Set a password: Remote Desktop logons need one."));
+            return Err(s("要设一个密码：远程桌面登录要用。", "Set a password: Remote Desktop logons need one.", "パスワードを設定してください：リモートデスクトップのログオンに必要です。"));
         }
         // (on bhyve the VM program downloads it when there is none)
         if bhyve_ok() {
             return Ok(());
         }
         if virtio.as_ref().is_none_or(|p| !p.exists()) {
-            return Err(s("还没选 virtio-win.iso。", "virtio-win.iso is not chosen yet."));
+            return Err(s("还没选 virtio-win.iso。", "virtio-win.iso is not chosen yet.", "virtio-win.iso がまだ選択されていません。"));
         }
         if !wimlib_ok() {
-            return Err(s("先装 wimlib：brew install wimlib。", "Install wimlib first: brew install wimlib."));
+            return Err(s("先装 wimlib：brew install wimlib。", "Install wimlib first: brew install wimlib.", "先に wimlib をインストールしてください：brew install wimlib"));
         }
         if !efiprobe_ok() {
-            return Err(s("缺 efiprobe.efi：重新运行 build.sh。", "efiprobe.efi is missing: run build.sh again."));
+            return Err(s("缺 efiprobe.efi：重新运行 build.sh。", "efiprobe.efi is missing: run build.sh again.", "efiprobe.efi がありません：build.sh をもう一度実行してください。"));
         }
     }
     Ok(())
@@ -1823,16 +1890,16 @@ fn check(os: Os, image: &Option<PathBuf>, virtio: &Option<PathBuf>, name: &str, 
 /// The row's state while `create` works on the VM (the `installing` file).
 fn install_state(what: &str) -> String {
     if let Some(why) = what.strip_prefix("win:failed:") {
-        return if zh() { format!("Windows 安装失败：{why}（详情在 logs 文件夹的 create.log）") } else { format!("Windows install failed: {why} (details: create.log in the logs folder)") };
+        return pick(format!("Windows 安装失败：{why}（详情在 logs 文件夹的 create.log）"), format!("Windows install failed: {why} (details: create.log in the logs folder)"), format!("Windows のインストールに失敗しました：{why}（詳細は logs フォルダの create.log）"));
     }
     match what {
-        "win:stick" => t("正在准备安装盘", "Preparing the install media").into(),
-        "win:phase1" => t("正在安装 Windows：1/2 复制系统文件", "Installing Windows: 1/2 copying the system").into(),
-        "win:phase2" => t("正在安装 Windows：2/2 设置和首次登录", "Installing Windows: 2/2 setup and first logon").into(),
+        "win:stick" => t("正在准备安装盘", "Preparing the install media", "インストールメディアを準備中").into(),
+        "win:phase1" => t("正在安装 Windows：1/2 复制系统文件", "Installing Windows: 1/2 copying the system", "Windows をインストール中：1/2 システムファイルのコピー").into(),
+        "win:phase2" => t("正在安装 Windows：2/2 设置和首次登录", "Installing Windows: 2/2 setup and first logon", "Windows をインストール中：2/2 セットアップと初回ログオン").into(),
         pct => match (pct.strip_prefix("dlv:"), pct.strip_prefix("dl:")) {
-            (Some(p), _) => format!("{} {p}%", t("正在下载 virtio 驱动", "Downloading the virtio drivers")),
-            (_, Some(p)) => format!("{} {p}%", t("正在从苹果下载 macOS", "Downloading macOS from Apple")),
-            _ => format!("{} {pct}%", t("正在安装 macOS", "Installing macOS")),
+            (Some(p), _) => format!("{} {p}%", t("正在下载 virtio 驱动", "Downloading the virtio drivers", "virtio ドライバをダウンロード中")),
+            (_, Some(p)) => format!("{} {p}%", t("正在从苹果下载 macOS", "Downloading macOS from Apple", "Apple から macOS をダウンロード中")),
+            _ => format!("{} {pct}%", t("正在安装 macOS", "Installing macOS", "macOS をインストール中")),
         },
     }
 }
