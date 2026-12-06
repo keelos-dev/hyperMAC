@@ -20,6 +20,7 @@ pub mod agent;
 pub mod capture;
 pub mod cursor;
 pub mod clip;
+pub mod clipfiles;
 pub mod clipimg;
 pub mod display;
 pub mod encoder;

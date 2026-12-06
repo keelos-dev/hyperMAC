@@ -98,6 +98,12 @@ ClientInfo flags，kRDPclient 也没有这个选项。
 
 NSPasteboard ↔ cliprdr（keel-rdp clip.rs）。M1 只做文本（UTF-8/UTF-16），图片、文件以后。
 
+文件（2026-12-06，`macrdp/src/clipfiles.rs`，做法照搬 kRDPclient Mac 端）：Mac 上访达复制的文件和
+文件夹按名字报给客户端，客户端粘贴时才从磁盘读；客户端复制的文件在这台 Mac 的剪贴板上只是占位
+（每个顶层文件一个「以后再给地址」的条目，由 `clip-promise files` 子进程持有），粘贴时才从客户端
+取到 `~/Library/Caches/hyperMAC/clipboard/<n>` 再把地址交出去。访达最多等约三分钟：超过 160 秒就
+不交，文件留在缓存里，占位重新放一次，再贴立刻有。服务端没有进度窗口，也不能取消。
+
 ## keelOS 主机兼容层（2026-11-09 定案并实现）
 
 用户拍板「可以将 macRDP 等同 keelOS 的角色」：macRDP 在 443（`--web`）上用 RDP 同一张

@@ -1,5 +1,7 @@
-//! The clipboard channel (CLIPRDR), text and pictures both ways (design.md "剪贴板"; keel-rdp
-//! clip.rs is the model, minus the guest agent and files; pictures: clipimg.rs):
+//! The clipboard channel (CLIPRDR), text, pictures and files both ways (design.md "剪贴板";
+//! keel-rdp clip.rs is the model, minus the guest agent; pictures: clipimg.rs; files:
+//! clipfiles.rs, offered by name and read when the client pastes, and from the client promised
+//! on the pasteboard and fetched when they are pasted here, `promise_files`):
 //!
 //! - Mac → client: a thread watches NSPasteboard's changeCount; a new string there is offered
 //!   as CF_UNICODETEXT (+ CF_TEXT), a picture as CF_DIB + "PNG"; the client asks for the data
@@ -12,6 +14,7 @@
 //!   taken, pasted or not): see `CHILD`. What we put there is remembered by changeCount so
 //!   the watcher does not offer it back.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -41,7 +44,13 @@ struct Inner {
     peer: std::net::IpAddr,
     /// a promised picture is being read on the Mac: where the client's answer goes
     wait: Mutex<Option<std::sync::mpsc::Sender<Option<Vec<u8>>>>>,
+    /// the Mac's files as the client was last sent them: it asks for one by its number there
+    sent: Mutex<Vec<PathBuf>>,
 }
+
+/// The pasteboard's changeCount with a client's files promised on it (`promise_files`): to
+/// read them there is to fetch them, so nobody here looks at such a pasteboard's files.
+static FILES_COUNT: AtomicIsize = AtomicIsize::new(-1);
 
 /// The picture a client copied, promised on the pasteboard and not fetched until it is read:
 /// whose it is, the format to ask for, and its data once it was fetched (the two types are
@@ -73,6 +82,53 @@ static CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 /// A picture is promised on the pasteboard; its changeCount.
 fn promise() -> Option<isize> {
+    promise_with(&[], || {
+        let (png, tiff) = fetch().map(|(png, tiff)| (png, tiff.unwrap_or_default())).unwrap_or_default();
+        let mut answer = Vec::with_capacity(8 + png.len() + tiff.len());
+        answer.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        answer.extend_from_slice(&(tiff.len() as u32).to_le_bytes());
+        answer.extend_from_slice(&png);
+        answer.extend_from_slice(&tiff);
+        answer
+    })
+}
+
+/// A client's files are promised on the pasteboard, each file and folder at the top of the
+/// copy as a file's address that is given when it is asked for; the changeCount. The child is
+/// run as `hypermac clip-promise files <folder> <name>…`; its `want` is answered with one
+/// line, `ok` when the files are in the folder, and then it gives the addresses. Anything
+/// else and that paste gets nothing; the promise is then put anew (the pasteboard asks for a
+/// thing once), for a paste after it: which has at once what came late, and fetches again what
+/// did not come.
+fn promise_files(remote: &Arc<crate::clipfiles::Remote>, clip: &Clip) -> Option<isize> {
+    let mut args = vec!["files".to_owned(), remote.folder().to_string_lossy().into_owned()];
+    args.extend(remote.tops());
+    if args.len() == 2 {
+        return None;
+    }
+    let (asked, again) = (Arc::clone(remote), clip.clone());
+    let count = promise_with(&args, move || {
+        let came = asked.here();
+        if came != crate::clipfiles::Came::Here {
+            let (remote, clip) = (Arc::clone(&asked), again.clone());
+            std::thread::spawn(move || {
+                // (when that paste is over: it asks for each file at the top)
+                std::thread::sleep(Duration::from_secs(3));
+                if remote.newest() && change_count() == FILES_COUNT.load(Ordering::Relaxed) {
+                    remote.again();
+                    clip.put_files(&remote);
+                }
+            });
+        }
+        if came == crate::clipfiles::Came::Here { b"ok\n".to_vec() } else { b"no\n".to_vec() }
+    })?;
+    FILES_COUNT.store(count, Ordering::Relaxed);
+    Some(count)
+}
+
+/// The child that holds a promise is started with `args` after `clip-promise`, and each
+/// `want` of its is answered with what `answer` gives. The promise's changeCount.
+fn promise_with(args: &[String], mut answer: impl FnMut() -> Vec<u8> + Send + 'static) -> Option<isize> {
     use std::io::{BufRead, Write};
     let mut held = CHILD.lock().unwrap();
     if let Some(mut old) = held.take() {
@@ -82,6 +138,7 @@ fn promise() -> Option<isize> {
     let exe = std::env::current_exe().ok()?;
     let mut child = std::process::Command::new(exe)
         .arg("clip-promise")
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -106,12 +163,7 @@ fn promise() -> Option<isize> {
                 if line.ok().as_deref() != Some("want") {
                     break;
                 }
-                let (png, tiff) = fetch().map(|(png, tiff)| (png, tiff.unwrap_or_default())).unwrap_or_default();
-                let mut answer = Vec::with_capacity(8 + png.len() + tiff.len());
-                answer.extend_from_slice(&(png.len() as u32).to_le_bytes());
-                answer.extend_from_slice(&(tiff.len() as u32).to_le_bytes());
-                answer.extend_from_slice(&png);
-                answer.extend_from_slice(&tiff);
+                let answer = answer();
                 if answers.write_all(&answer).and_then(|()| answers.flush()).is_err() {
                     break;
                 }
@@ -143,7 +195,11 @@ objc2::define_class!(
         /// AppKit, on the child's main thread: something reads the promised picture.
         #[unsafe(method(pasteboard:item:provideDataForType:))]
         fn provide_data(&self, _pb: Option<&NSPasteboard>, item: &objc2_app_kit::NSPasteboardItem, kind: &NSString) {
-            provide(item, crate::clipimg::is_tiff(kind));
+            // (a file's item carries its name)
+            match item.stringForType(&NSString::from_str(FILE_NAME)) {
+                Some(name) => provide_file(item, kind, &name.to_string()),
+                None => provide(item, crate::clipimg::is_tiff(kind)),
+            }
         }
 
         /// The pasteboard holds something else now.
@@ -154,7 +210,34 @@ objc2::define_class!(
     }
 );
 
+/// The type a promised file's item has its name under (this program's own; the child's).
+const FILE_NAME: &str = "dev.keelos.hypermac.clip-file-name";
+/// In the child: the folder the promised files are fetched into.
+static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// In the child: a promised file is asked for (who pastes waits here). The service is asked
+/// once to fetch the copy, and when it says the files are there, this one's address is given.
+fn provide_file(item: &objc2_app_kit::NSPasteboardItem, kind: &NSString, name: &str) {
+    use std::io::{BufRead, Write};
+    static THERE: Mutex<Option<bool>> = Mutex::new(None);
+    let mut there = THERE.lock().unwrap();
+    if there.is_none() {
+        println!("want");
+        let mut line = String::new();
+        let said = std::io::stdout().flush().is_ok() && std::io::stdin().lock().read_line(&mut line).is_ok();
+        *there = Some(said && line.trim() == "ok");
+    }
+    let Some(folder) = FOLDER.lock().unwrap().clone() else { return };
+    if *there == Some(true)
+        && let Some(path) = folder.join(name).to_str()
+        && let Some(address) = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(path)).absoluteString()
+    {
+        item.setString_forType(&address, kind);
+    }
+}
+
 /// `hypermac clip-promise`: see `CHILD`. The main thread of a process of its own.
+/// `hypermac clip-promise files <folder> <name>…`: a client's files (`promise_files`).
 pub fn promise_command() -> anyhow::Result<()> {
     use std::io::Write;
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -163,7 +246,29 @@ pub fn promise_command() -> anyhow::Result<()> {
         fn CFRunLoopRunInMode(mode: *const std::ffi::c_void, seconds: f64, return_after_source: u8) -> i32;
     }
     let owner: objc2::rc::Retained<Owner> = unsafe { objc2::msg_send![<Owner as objc2::AnyThread>::alloc(), init] };
-    let count = crate::clipimg::promise_on(&NSPasteboard::generalPasteboard(), objc2::runtime::ProtocolObject::from_ref(&*owner));
+    let argv: Vec<String> = std::env::args().skip_while(|arg| arg != "clip-promise").skip(1).collect();
+    let provider = objc2::runtime::ProtocolObject::from_ref(&*owner);
+    let count = if argv.first().map(String::as_str) == Some("files") && argv.len() > 2 {
+        *FOLDER.lock().unwrap() = Some(PathBuf::from(&argv[1]));
+        let pb = NSPasteboard::generalPasteboard();
+        // (for this Mac only: the Universal Clipboard asks for all of such a copy at once,
+        // and that is the fetching; kRDPclient found it, 2026-12-06)
+        this_mac_only(&pb);
+        let items: Vec<_> = argv[2..]
+            .iter()
+            .map(|name| {
+                let item = objc2_app_kit::NSPasteboardItem::new();
+                item.setString_forType(&NSString::from_str(name), &NSString::from_str(FILE_NAME));
+                // SAFETY: the pasteboard's type of a file's address.
+                item.setDataProvider_forTypes(provider, &objc2_foundation::NSArray::from_slice(&[unsafe { objc2_app_kit::NSPasteboardTypeFileURL }]));
+                objc2::runtime::ProtocolObject::from_retained(item)
+            })
+            .collect();
+        pb.writeObjects(&objc2_foundation::NSArray::from_retained_slice(&items));
+        pb.changeCount()
+    } else {
+        crate::clipimg::promise_on(&NSPasteboard::generalPasteboard(), provider)
+    };
     println!("ready {count}");
     std::io::stdout().flush()?;
     // until something else is copied, or the service is gone (then init is the parent)
@@ -262,6 +367,8 @@ enum Kind {
     /// a JPEG file's bytes (kRDPclient on a phone offers it as "JFIF": far smaller than a DIB)
     Jpeg,
     Dib,
+    /// the list of the files the client copied
+    Files,
 }
 
 /// The id we give the registered "PNG" format in our own format lists (any id from 0xC000 up;
@@ -315,6 +422,7 @@ impl Clip {
             asked: Mutex::new(None),
             peer: peer.to_canonical(),
             wait: Mutex::new(None),
+            sent: Mutex::new(Vec::new()),
         }));
         let weak = Arc::downgrade(&c.0);
         std::thread::Builder::new()
@@ -338,6 +446,25 @@ impl Clip {
         // (what this client's own PC put there is not news to it)
         let now = change_count(); // (first: the two locks are never held together)
         if *FROM_CLIENT.lock().unwrap() == Some((now, self.0.peer)) {
+            return;
+        }
+        // a client's files, promised and not fetched: not looked at (FILES_COUNT), and nothing
+        // of them is another client's to paste
+        if now == FILES_COUNT.load(Ordering::Relaxed) {
+            return;
+        }
+        // Files copied in the Finder: offered by their names, read when they are pasted. (They
+        // come with their names as text and their icon as a picture: not offered beside them.)
+        let paths = {
+            let _g = pasteboard_lock();
+            crate::clipfiles::pasteboard_paths(&NSPasteboard::generalPasteboard())
+        };
+        if !paths.is_empty() {
+            let offer = crate::clipfiles::offer(&paths);
+            debug!(n = offer.descriptors.len(), "CLIPRDR: offering the Mac's copied files");
+            *self.0.sent.lock().unwrap() =
+                offer.descriptors.iter().filter_map(|d| offer.paths.get(&crate::clipfiles::key(d)).cloned()).collect();
+            self.send(ClipboardMessage::SendInitiateFileCopy(offer.descriptors));
             return;
         }
         let mut formats = Vec::new();
@@ -370,6 +497,17 @@ impl Clip {
         drop(_g);
         *FROM_CLIENT.lock().unwrap() = Some((count, self.0.peer));
         info!(chars = text.chars().count(), "CLIPRDR: the client's text is on the Mac's clipboard");
+    }
+
+    /// The client's files go onto the Mac's pasteboard as a promise (`promise_files`).
+    fn put_files(&self, remote: &Arc<crate::clipfiles::Remote>) {
+        let Some(count) = promise_files(remote, self) else {
+            warn!("CLIPRDR: could not promise the client's files");
+            return;
+        };
+        self.0.seen.store(count, Ordering::Relaxed);
+        *FROM_CLIENT.lock().unwrap() = Some((count, self.0.peer));
+        info!(files = remote.count(), bytes = remote.bytes(), "CLIPRDR: the client copied files: on the Mac's clipboard as a promise");
     }
 
     /// The client's picture goes onto the Mac's pasteboard (PNG + TIFF).
@@ -466,6 +604,25 @@ impl CliprdrBackend for Backend {
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
         ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+            | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
+    }
+
+    /// What the client copied is files, and here is their list (asked for in
+    /// `on_remote_copy`): promised on the pasteboard, fetched when they are pasted.
+    fn on_remote_file_list(&mut self, files: &[ironrdp_cliprdr::pdu::FileDescriptor], lock: Option<u32>) {
+        self.0 .0.asked.lock().unwrap().take();
+        let clip = self.0.clone();
+        let send: crate::clipfiles::Send = Box::new(move |m| {
+            let sender = clip.0.sender.lock().unwrap();
+            sender.as_ref().is_some_and(|tx| tx.send(ServerEvent::Clipboard(m)).is_ok())
+        });
+        let remote = crate::clipfiles::Remote::new(files, send, lock);
+        // (not on this thread: the child is waited for)
+        let clip = self.0.clone();
+        std::thread::spawn(move || clip.put_files(&remote));
     }
 
     fn on_ready(&mut self) {
@@ -497,7 +654,19 @@ impl CliprdrBackend for Backend {
             .find(|f| f.name().is_some_and(|n| n.value().eq_ignore_ascii_case("JFIF")))
             .map(|f| (f.id(), Kind::Jpeg));
         let dib = [ClipboardFormatId::CF_DIBV5, ClipboardFormatId::CF_DIB].into_iter().find(|w| has(*w)).map(|id| (id, Kind::Dib));
-        match text.or(png).or(jpeg).or(dib) {
+        let files = formats
+            .iter()
+            .find(|f| f.name().is_some_and(|n| n.value() == "FileGroupDescriptorW"))
+            .map(|f| (f.id(), Kind::Files));
+        // (another copy takes the place of files that were promised or being fetched)
+        crate::clipfiles::forget_remote();
+        match files.or(text).or(png).or(jpeg).or(dib) {
+            // files: their list first (it comes to `on_remote_file_list`)
+            Some((id, kind @ Kind::Files)) => {
+                debug!(?id, "CLIPRDR: the client copied files, asking for their list");
+                *self.0 .0.asked.lock().unwrap() = Some((id, kind));
+                self.0.send(ClipboardMessage::SendInitiatePaste(id));
+            }
             Some((id, kind @ Kind::Text)) => {
                 debug!(?id, ?kind, "CLIPRDR: the client copied text, fetching it");
                 *self.0 .0.asked.lock().unwrap() = Some((id, kind));
@@ -573,14 +742,21 @@ impl CliprdrBackend for Backend {
                 None => debug!(?id, "CLIPRDR: data in a format we do not take"),
             },
             Kind::Png | Kind::Jpeg | Kind::Dib => self.0.put_image(r.data(), kind),
+            // (the list of files comes to `on_remote_file_list`)
+            Kind::Files => {}
         }
     }
 
-    fn on_file_contents_request(&mut self, _: FileContentsRequest) {
-        debug!("CLIPRDR: files are not shared");
+    /// The client pastes a file of the Mac's: its size, or a piece of it.
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        let path = usize::try_from(request.index).ok().and_then(|index| self.0 .0.sent.lock().unwrap().get(index).cloned());
+        self.0.send(ClipboardMessage::SendFileContentsResponse(crate::clipfiles::answer(path.as_deref(), &request)));
     }
 
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    /// A piece of a file of the client's that is being pasted on the Mac.
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        crate::clipfiles::answered(&response);
+    }
 
     fn on_lock(&mut self, _: LockDataId) {}
 
@@ -606,6 +782,7 @@ mod pasteboard_tests {
             asked: Mutex::new(None),
             peer: "192.168.1.10".parse().unwrap(),
             wait: Mutex::new(None),
+            sent: Mutex::new(Vec::new()),
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         *inner.sender.lock().unwrap() = Some(tx);
