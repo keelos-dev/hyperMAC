@@ -81,6 +81,17 @@ impl Extension for Machines {
         vms::guests(rdp_port)
     }
 
+    /// kRDPclient's Start on a virtual machine (user, 2026-12-06). The other power buttons
+    /// are the window's so far.
+    fn guest_power(&self, state: &std::path::Path, uuid: &str, action: &str) -> Option<Result<(), String>> {
+        let vm = vms::list().into_iter().find(|vm| vms::uuid_of(&vm.name) == uuid)?;
+        Some(match action {
+            "start" | "resume" if vm.running => Err(format!("{} is running already", vm.name)),
+            "start" | "resume" => vms::start_detached(state, &vm.name).map_err(|e| format!("{} cannot be started: {e}", vm.name)),
+            _ => Err("hyperMAC starts its virtual machines from here; the rest is done in its window on the Mac".to_owned()),
+        })
+    }
+
     fn tab(&self) -> Option<&'static str> {
         Some(gui::t("虚拟机", "Virtual Machines", "仮想マシン"))
     }

@@ -104,6 +104,25 @@ NSPasteboard ↔ cliprdr（keel-rdp clip.rs）。M1 只做文本（UTF-8/UTF-16�
 取到 `~/Library/Caches/hyperMAC/clipboard/<n>` 再把地址交出去。访达最多等约三分钟：超过 160 秒就
 不交，文件留在缓存里，占位重新放一次，再贴立刻有。服务端没有进度窗口，也不能取消。
 
+**客户端的锁定（2026-12-07，在 Windows 上写的，没有在 macOS 上编译过，待 Mac 上编译实测）**：
+以前 `on_lock`、`on_unlock` 是空的，客户端来要文件内容时一律从「最近一次报出去的列表」里按序号取。
+客户端正在粘贴一个大文件时，Mac 上又复制了别的文件，剩下的部分就从新列表的同一序号读：得到前半截
+是甲、后半截是乙的文件，或者提前结束，都不报错。现在客户端发来锁定时把当时的列表按锁定编号存一份
+（`clip.rs` `locked`），带编号的请求从那一份里取，解锁时丢掉。读的位置超过文件末尾改为报错
+（`clipfiles.rs` `answer`；正好在末尾仍回空）。没处理的一种情况：两份列表紧挨着发出、第一份的锁定
+在第二份发出之后才到，会存成第二份（这版 IronRDP 不通知「列表已被确认」，分不出来）。kRDPclient
+Mac 端同一天做了对应的改动，见它的 TODO-macOS.md。
+
+要在 Mac 上验的：
+
+- `./build.sh` 能编过（`LockDataId` 的 `.0`、`FileContentsRequest` 的 `data_id` 是按 kRDPclient 那版
+  IronRDP 的写法写的，这边钉的版本若不同要改）。
+- Windows 上的 kRDPclient 连这台 Mac：访达里复制小文件，到 Windows 粘贴；再复制大文件粘贴；反过来再
+  做一遍。每个文件和原件比对。
+- 针对这次改动的：在 Windows 上粘贴一个几百 MB 的 Mac 文件，传的过程中在访达里再复制另一个文件。
+  第一个文件要完整且和原件一致。
+- 一个带子文件夹的文件夹。
+
 ## keelOS 主机兼容层（2026-11-09 定案并实现）
 
 用户拍板「可以将 macRDP 等同 keelOS 的角色」：macRDP 在 443（`--web`）上用 RDP 同一张

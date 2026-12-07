@@ -163,7 +163,13 @@ pub fn answer(path: Option<&Path>, request: &FileContentsRequest) -> FileContent
     if request.flags.contains(FileContentsFlags::SIZE) {
         return FileContentsResponse::new_size_response(stream, size);
     }
-    if about.is_dir() || request.position >= size {
+    // Past the file's end: not this file (it changed, or the request is for another list's).
+    // Nothing given would be taken for the file's end, and a shorter file written with no word
+    // of it (2026-12-07).
+    if !about.is_dir() && request.position > size {
+        return FileContentsResponse::new_error(stream);
+    }
+    if about.is_dir() || request.position == size {
         return FileContentsResponse::new_data_response(stream, Vec::new());
     }
     let wanted = u64::from(request.requested_size.min(MOST_GIVEN)).min(size - request.position) as usize;

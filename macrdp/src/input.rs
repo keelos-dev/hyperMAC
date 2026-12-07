@@ -82,6 +82,7 @@ fn keycode(code: u8, extended: bool) -> Option<u16> {
         (0x48, true) => 126, (0x50, true) => 125,                                 // Up Down
         (0x4b, true) => 123, (0x4d, true) => 124,                                 // Left Right
         (0x5d, true) => 110,                                                      // Menu -> contextual menu
+        (0x7b, false) => 102, (0x79, false) => 104,                               // 無変換 -> 英数, 変換 -> かな (what a Mac client's JIS keys arrive as)
         _ => return None,
     })
 }

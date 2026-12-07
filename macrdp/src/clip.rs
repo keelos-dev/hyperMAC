@@ -46,7 +46,13 @@ struct Inner {
     wait: Mutex<Option<std::sync::mpsc::Sender<Option<Vec<u8>>>>>,
     /// the Mac's files as the client was last sent them: it asks for one by its number there
     sent: Mutex<Vec<PathBuf>>,
+    /// the lists the client holds for a paste, by the lock's number (`on_lock`): a paste
+    /// that is under way reads on from its own list when something else is copied on the Mac
+    locked: Mutex<std::collections::HashMap<u32, Vec<PathBuf>>>,
 }
+
+/// Locks kept at most.
+const MOST_LOCKED: usize = 64;
 
 /// The pasteboard's changeCount with a client's files promised on it (`promise_files`): to
 /// read them there is to fetch them, so nobody here looks at such a pasteboard's files.
@@ -423,6 +429,7 @@ impl Clip {
             peer: peer.to_canonical(),
             wait: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
+            locked: Mutex::new(std::collections::HashMap::new()),
         }));
         let weak = Arc::downgrade(&c.0);
         std::thread::Builder::new()
@@ -749,7 +756,16 @@ impl CliprdrBackend for Backend {
 
     /// The client pastes a file of the Mac's: its size, or a piece of it.
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
-        let path = usize::try_from(request.index).ok().and_then(|index| self.0 .0.sent.lock().unwrap().get(index).cloned());
+        // (from the list the client locked, when it gives a lock's number that holds one:
+        // 2026-12-07, a file being pasted was read on from the list sent last, which another
+        // copy on the Mac had replaced)
+        let path = usize::try_from(request.index).ok().and_then(|index| {
+            let locked = self.0 .0.locked.lock().unwrap();
+            match request.data_id.and_then(|id| locked.get(&id)) {
+                Some(list) => list.get(index).cloned(),
+                None => self.0 .0.sent.lock().unwrap().get(index).cloned(),
+            }
+        });
         self.0.send(ClipboardMessage::SendFileContentsResponse(crate::clipfiles::answer(path.as_deref(), &request)));
     }
 
@@ -758,9 +774,23 @@ impl CliprdrBackend for Backend {
         crate::clipfiles::answered(&response);
     }
 
-    fn on_lock(&mut self, _: LockDataId) {}
+    /// The client holds the list it was sent last, for the paste it begins. (Two lists sent
+    /// one right after the other, and the lock for the first coming after the second went
+    /// out, would hold the second: this IronRDP does not say when a list is answered.)
+    fn on_lock(&mut self, id: LockDataId) {
+        let list = self.0 .0.sent.lock().unwrap().clone();
+        let mut locked = self.0 .0.locked.lock().unwrap();
+        if list.is_empty() || (locked.len() >= MOST_LOCKED && !locked.contains_key(&id.0)) {
+            // (a number used again must not keep the list it stood for before)
+            locked.remove(&id.0);
+        } else {
+            locked.insert(id.0, list);
+        }
+    }
 
-    fn on_unlock(&mut self, _: LockDataId) {}
+    fn on_unlock(&mut self, id: LockDataId) {
+        self.0 .0.locked.lock().unwrap().remove(&id.0);
+    }
 }
 
 #[cfg(test)]
@@ -783,6 +813,7 @@ mod pasteboard_tests {
             peer: "192.168.1.10".parse().unwrap(),
             wait: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
+            locked: Mutex::new(std::collections::HashMap::new()),
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         *inner.sender.lock().unwrap() = Some(tx);

@@ -62,6 +62,13 @@ pub trait Extension: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The web face was asked to do `action` ("start", "resume", "stop", ...: keel's words) to
+    /// the desktop `uuid` of [`Self::guests`]. None: no desktop of the extension's.
+    /// Some(Err(why)): it is one, and that is not done (now, or at all).
+    fn guest_power(&self, _state: &Path, _uuid: &str, _action: &str) -> Option<Result<(), String>> {
+        None
+    }
+
     // ---- the window (all on the main thread) ---------------------------------------------
 
     /// The title of its tab beside "Host" on the main page. None: no tabs at all.

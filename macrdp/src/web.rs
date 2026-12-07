@@ -8,6 +8,7 @@
 //!   GET /v1/vms                     Bearer token -> [ the one guest ]
 //!   GET /v1/vms/{uuid}              the same guest
 //!   GET /v1/vms/{uuid}/consoles     {"running":true,"vnc":false}
+//!   POST /v1/vms/{uuid}/start       Bearer token: a virtual machine is started (ext.rs `guest_power`)
 //!   POST /login                     {"password", "user"?} = the hyperMAC account (account.rs:
 //!                                   this Mac's user and login password) -> a short web session
 //!                                   (cookie + csrf)
@@ -281,8 +282,29 @@ async fn handle(stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, 
         "rdp": { "port": st.rdp_port },
     });
     let plain = |code: u16, body: serde_json::Value| -> Answer { (code, body, None) };
-    let (code, body, cookie) = if method != "GET" && path.starts_with("/v1/vms/") {
-        plain(403, serde_json::json!({"error": "hyperMAC: the Mac's power is not keel's to switch"}))
+    // POST /v1/vms/{uuid}/{action}: a power button of kRDPclient's (keel's API). This Mac's
+    // own power is nobody's to switch from there; a virtual machine's is the extension's to
+    // say (hyperMAC starts its machines).
+    let power = (method != "GET").then(|| path.strip_prefix("/v1/vms/")).flatten().map(|rest| {
+        let (uuid, action) = rest.split_once('/').unwrap_or((rest, ""));
+        if uuid == st.uuid {
+            return plain(403, serde_json::json!({"error": "hyperMAC: the Mac's power is not keel's to switch"}));
+        }
+        if !token_ok(&st.tokens, &bearer) {
+            return plain(401, serde_json::json!({"error": "a token made by `hypermac token` goes in Authorization: Bearer"}));
+        }
+        let state_dir = st.tokens.parent().unwrap_or(std::path::Path::new("."));
+        match crate::ext::get().and_then(|e| e.guest_power(state_dir, uuid, action)) {
+            Some(Ok(())) => {
+                info!(uuid, action, "web: a guest's power");
+                plain(200, serde_json::json!({}))
+            }
+            Some(Err(why)) => plain(409, serde_json::json!({"error": why})),
+            None => plain(404, serde_json::json!({"error": "no such guest"})),
+        }
+    });
+    let (code, body, cookie) = if let Some(answer) = power {
+        answer
     } else if path == "/v1/version" {
         // build: the commit in the release's name (a development build has none)
         plain(200, serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "product": "hyperMAC", "build": option_env!("MACRDP_COMMIT").unwrap_or("dev")}))
