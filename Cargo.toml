@@ -1,6 +1,6 @@
 [package]
 name = "hypermac"
-version = "1.6.3"
+version = "1.6.4"
 edition = "2024"
 description = "macRDP (macrdp/) plus virtual machines and their management"
 publish = false

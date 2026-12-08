@@ -189,10 +189,9 @@ kRDPclient before judging hyperMAC.
 
 - A user must be logged in on the Mac: at the login window (after a restart without automatic
   login) nobody can connect. Turn on automatic login in System Settings → Users & Groups.
-- The Mac needs a display, or a dummy plug (HDMI headless adapter); with nothing attached macOS
-  has no screen to capture.
-- Clipboard: text and pictures (screenshots, copied images), no files yet.
-- The mouse pointer is part of the picture; there is no client-side pointer yet.
+- No display is needed on a Mac mini M4: macOS keeps a 1920×1080 screen of its own. Other models
+  were not tried; where there is no picture, use a dummy plug (HDMI headless adapter).
+- Clipboard: text, pictures and files (files tried with kRDPclient; they travel when pasted).
 - The login is your Mac account, so anyone who knows your Mac password can connect: use a good
   one, and keep port 3389/443 inside your network. hyperMAC does not store the password; for mstsc
   it keeps the password's NT hash in a file only your account can read. After changing the Mac
@@ -238,9 +237,11 @@ kRDPclient before judging hyperMAC.
   setup survives a restart of the guest is not tested yet.
 - Start at Login starts a machine when you log in to the Mac, not when the Mac starts with
   nobody logged in.
-- Sound from virtual machines: Windows only. It plays on the Mac while the VM's window is open,
-  and goes to kRDPclient when that is connected to the VM (new). macOS, Linux and
-  FreeBSD guests have no sound yet.
+- Sound from virtual machines: a Windows guest plays on the Mac while its window is open, and
+  to kRDPclient when that is connected to the VM. A macOS guest has sound in kRDPclient (the
+  hyperMAC in the guest sends it); to hear it on this Mac, turn on "Play Sound on This Mac" in
+  Edit… (new, also there for Linux guests; it then plays with the window closed too, and nobody
+  has listened to it yet). A Linux guest's sound does not reach kRDPclient; FreeBSD guests have none.
 - Bridged networking, sleep/wake and long uptimes are not tested enough.
 - The firmware's Secure Boot keeps its keys where the guest's kernel could reach them (the EDK2
   platform has no protected variable store): enough for Windows' requirements, not the strength

@@ -807,6 +807,8 @@ pub struct Wizard {
     rosetta: bool,
     /// start at login (vm.json "autostart")
     autostart: bool,
+    /// a Virtualization.framework guest's sound plays on this Mac (vm.json "host_sound")
+    host_sound: bool,
     /// Step::Snapshots: the next snapshot's label, the clone's name
     label: String,
     clone: String,
@@ -864,6 +866,7 @@ fn new_vm() {
             gpu3d_was: false,
             rosetta: false,
             autostart: false,
+            host_sound: false,
             label: String::new(),
             clone: String::new(),
             listed: Vec::new(),
@@ -901,6 +904,7 @@ fn edit_vm(name: &str) {
         w.image = str_of(&c, "iso").map(PathBuf::from);
         let on = |k: &str| c.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         (w.gpu3d, w.gpu3d_was, w.rosetta, w.autostart) = (on("gpu3d"), on("gpu3d"), on("rosetta"), on("autostart"));
+        w.host_sound = on("host_sound");
         w.window.clone()
     });
     if let Some(window) = window {
@@ -1054,6 +1058,7 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
     };
     let bhyve = std::fs::read(vm_dir(&name).join("vm.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|c| str_of(&c, "engine") == Some("bhyve"));
     let (gpu3d, rosetta, autostart) = wiz(|w| (w.gpu3d, w.rosetta, w.autostart)).unwrap_or_default();
+    let host_sound = wiz(|w| w.host_sound).unwrap_or_default();
     let net = switch(bridged, |on| {
         wiz(|w| w.bridged = on);
     });
@@ -1111,6 +1116,16 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
             wiz(|w| w.autostart = on);
         })),
     ));
+    if !bhyve && os != Os::Windows {
+        rows.push(row(
+            None,
+            t("在这台 Mac 上播放声音", "Play Sound on This Mac", "このMacでサウンドを再生"),
+            Some(t("虚拟机播放的声音从这台 Mac 出来，窗口关着时也是", "What the VM plays is heard on this Mac, also while its window is closed", "仮想マシンのサウンドをこのMacで再生します（ウインドウを閉じていても再生されます）")),
+            Some(&switch(host_sound, |on| {
+                wiz(|w| w.host_sound = on);
+            })),
+        ));
+    }
     if os == Os::Windows && bhyve && (gpu3d_ok() || gpu3d) {
         rows.push(row(
             None,
@@ -1167,6 +1182,7 @@ fn save_vm() {
     }
     let (c, m, d, w, h) = (cpus.parse::<u64>().unwrap(), mem.parse::<u64>().unwrap(), disk.parse::<u64>().unwrap(), w_.parse::<u64>().unwrap(), h_.parse::<u64>().unwrap());
     let (gpu3d, gpu3d_was, rosetta, autostart) = wiz(|w| (w.gpu3d, w.gpu3d_was, w.rosetta, w.autostart)).unwrap_or_default();
+    let host_sound = wiz(|w| w.host_sound).unwrap_or_default();
     if gpu3d != gpu3d_was {
         // the VM program does it: with the adapter goes a CD with the guest's driver
         if let Err(e) = vm_cmd(&["gpu3d", &name, if gpu3d { "on" } else { "off" }]) {
@@ -1203,7 +1219,7 @@ fn save_vm() {
             }
             None => {}
         }
-        for (k, on) in [("rosetta", rosetta), ("autostart", autostart)] {
+        for (k, on) in [("rosetta", rosetta), ("autostart", autostart), ("host_sound", host_sound)] {
             if on {
                 j.insert(k.into(), true.into());
             } else {

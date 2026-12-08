@@ -1,6 +1,6 @@
 [package]
 name = "macrdp"
-version = "1.6.3"
+version = "1.6.4"
 edition = "2024"
 description = "RDP server for the Mac's physical desktop (docs/design.md)"
 publish = false

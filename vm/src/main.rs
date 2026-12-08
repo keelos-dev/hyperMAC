@@ -115,6 +115,11 @@ pub struct VmConf {
     /// it and register it for x86-64 binaries (vm/README.md has the lines).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rosetta: bool,
+    /// Virtualization.framework guests (macOS, Linux): what the guest plays is heard on this
+    /// Mac. The framework takes the sink when the VM starts and keeps it, so this cannot go by
+    /// the window being open as a bhyve guest's sound does. Off: the card's output goes nowhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_sound: bool,
     /// Windows: the token of hyperMAC's agent in the guest (vm/tools/win-agent), which tells
     /// the host where the guest's windows are (coherence.rs). `hypermac agent NAME` makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

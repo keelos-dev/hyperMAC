@@ -180,10 +180,13 @@ fn config_macos(dir: &Path, c: &VmConf, new_hw: Option<&VZMacHardwareModel>) -> 
             Retained::into_super(VZMacTrackpadConfiguration::new()),
         ]));
 
-        // A sound card whose output goes nowhere on the host: the guest has a default output
-        // device (macRDP in the guest taps it), and the host stays silent.
+        // A sound card: the guest has a default output device (macRDP in the guest taps it).
+        // Its output goes nowhere on the host unless vm.json says "host_sound".
         let snd = VZVirtioSoundDeviceConfiguration::new();
         let out = VZVirtioSoundDeviceOutputStreamConfiguration::new();
+        if c.host_sound {
+            out.setSink(Some(&VZHostAudioOutputStreamSink::new()));
+        }
         snd.setStreams(&NSArray::from_retained_slice(&[Retained::into_super(out)]));
         cfg.setAudioDevices(&NSArray::from_retained_slice(&[Retained::into_super(snd)]));
 
@@ -258,6 +261,7 @@ pub fn create(name: &str, args: &[String]) -> anyhow::Result<()> {
         gpu3d: false,
         autostart: false,
         rosetta: false,
+        host_sound: false,
         agent: None,
     };
     let disk_gb = num(args, "--disk-gb", 64);
@@ -919,6 +923,7 @@ pub(crate) fn create_linux(name: &str, args: &[String]) -> anyhow::Result<()> {
         autostart: false,
         // --rosetta: x86-64 Linux programs in the guest (Virtualization.framework's Linux only)
         rosetta: !windows && !freebsd && args.iter().any(|a| a == "--rosetta"),
+        host_sound: false,
         agent: None,
     };
     std::fs::File::create(dir.join("disk.img"))?.set_len(num(args, "--disk-gb", if windows { 64 } else { 32 }) << 30)?;
@@ -1160,6 +1165,9 @@ fn config_linux(dir: &Path, c: &VmConf, iso: Option<&str>) -> anyhow::Result<Ret
 
         let snd = VZVirtioSoundDeviceConfiguration::new();
         let out = VZVirtioSoundDeviceOutputStreamConfiguration::new();
+        if c.host_sound {
+            out.setSink(Some(&VZHostAudioOutputStreamSink::new()));
+        }
         snd.setStreams(&NSArray::from_retained_slice(&[Retained::into_super(out)]));
         cfg.setAudioDevices(&NSArray::from_retained_slice(&[Retained::into_super(snd)]));
 
