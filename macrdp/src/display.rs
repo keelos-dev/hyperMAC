@@ -41,6 +41,10 @@ impl Display {
 #[async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
+        // (asked again after a resize: the display's size by now, capture.rs)
+        if let Some(now) = crate::vdisplay::screen_now(self.screen.id) {
+            self.screen = now;
+        }
         DesktopSize {
             width: self.screen.width.min(u32::from(u16::MAX)) as u16,
             height: self.screen.height.min(u32::from(u16::MAX)) as u16,
@@ -71,6 +75,9 @@ impl RdpServerDisplay for Display {
         // A capture that fails to start (permission revoked, display gone) ends the
         // session instead of erroring the server: the channel closes, next_update
         // returns None.
+        if let Some(now) = crate::vdisplay::screen_now(self.screen.id) {
+            self.screen = now;
+        }
         let rx = match capture::start(self.screen, self.video.clone(), self.sound.clone(), self.mute.clone()) {
             Ok(rx) => rx,
             Err(e) => {

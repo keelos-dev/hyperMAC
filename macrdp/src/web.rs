@@ -8,7 +8,8 @@
 //!   GET /v1/vms                     Bearer token -> [ the one guest ]
 //!   GET /v1/vms/{uuid}              the same guest
 //!   GET /v1/vms/{uuid}/consoles     {"running":true,"vnc":false}
-//!   POST /v1/vms/{uuid}/start       Bearer token: a virtual machine is started (ext.rs `guest_power`)
+//!   POST /v1/vms/{uuid}/{action}    Bearer token: start, resume, stop, kill, suspend of a virtual
+//!                                   machine (ext.rs `guest_power`); 409 with the reason when not done
 //!   POST /login                     {"password", "user"?} = the hyperMAC account (account.rs:
 //!                                   this Mac's user and login password) -> a short web session
 //!                                   (cookie + csrf)

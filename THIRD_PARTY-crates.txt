@@ -1,6 +1,6 @@
 Third-party software in macrdp
 ========================================
-Cargo.lock sha256: d6c800d0d4481687fd2e567397b4b220e8eca05f63e7dd49c40271b87ae96f47
+Cargo.lock sha256: 65ee345fb85c9733f46128954089512f70ff1f39e0f5ddb4c28c11b4d32b1ca6
 
 addchain 0.2.1
   License: MIT OR Apache-2.0

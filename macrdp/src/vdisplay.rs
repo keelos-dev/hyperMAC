@@ -83,6 +83,16 @@ pub fn main_screen() -> Option<Screen> {
     (id != 0 && b.w >= 1.0 && b.h >= 1.0).then_some(Screen { id, width: b.w as u32, height: b.h as u32 })
 }
 
+/// Display `id` as it is at this moment: its size changes under a session when the user picks
+/// another resolution in System Settings. None: no such display (any more).
+pub fn screen_now(id: u32) -> Option<Screen> {
+    if id == 0 {
+        return None;
+    }
+    let b = unsafe { CGDisplayBounds(id) };
+    (b.w >= 1.0 && b.h >= 1.0).then_some(Screen { id, width: b.w as u32, height: b.h as u32 })
+}
+
 /// Wait until the main display is one `ok` accepts (the window server takes a second or two
 /// to put a display in or take it out).
 fn settled(ok: impl Fn(Screen) -> bool) -> Option<Screen> {

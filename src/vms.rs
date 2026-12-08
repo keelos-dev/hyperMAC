@@ -259,13 +259,44 @@ pub fn guests(rdp_port: u16) -> Vec<serde_json::Value> {
 const PAIRING: &str = "guest-rdp.json";
 
 fn ctl_info(name: &str) -> Option<serde_json::Value> {
+    ctl(name, "info")
+}
+
+/// One request to a running VM's ctl.sock, its JSON answer (1 s at most). None: no answer
+/// (not running, or gone meanwhile).
+fn ctl(name: &str, cmd: &str) -> Option<serde_json::Value> {
     use std::io::{BufRead, BufReader, Write};
     let mut s = std::os::unix::net::UnixStream::connect(dir(name).join("ctl.sock")).ok()?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(1))).ok()?;
-    writeln!(s, "info").ok()?;
+    writeln!(s, "{cmd}").ok()?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
+}
+
+/// A power button of kRDPclient's on the machine `vm` (keel's actions: start, resume, stop,
+/// kill, suspend, reset), done the way the window's buttons do it. Err: why it is not done.
+pub fn power(state: &std::path::Path, vm: &Vm, action: &str) -> Result<(), String> {
+    let name = &vm.name;
+    let cmd = match action {
+        "start" | "resume" if vm.running => return Err(format!("{name} is running already")),
+        "start" | "resume" => return start_detached(state, name).map_err(|e| format!("{name} cannot be started: {e}")),
+        "stop" | "kill" | "suspend" if !vm.running => return Err(format!("{name} is not running")),
+        // stop: the guest system is asked to shut down (it may take its time, or ask its
+        // user); kill: the plug; suspend: to a file, for the machines that can
+        "stop" | "kill" | "suspend" => action,
+        "reset" => return Err("hyperMAC has no reset: shut the machine down and start it".to_owned()),
+        _ => return Err(format!("hyperMAC does not know \"{action}\"")),
+    };
+    match ctl(name, cmd) {
+        Some(a) => match a.get("error").and_then(|e| e.as_str()) {
+            Some(e) => Err(e.to_owned()),
+            None => Ok(()),
+        },
+        // no answer to a kill: it is gone, which was asked
+        None if cmd == "kill" => Ok(()),
+        None => Err(format!("{name} does not answer")),
+    }
 }
 
 fn guest_ip(name: &str) -> Option<String> {

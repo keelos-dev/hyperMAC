@@ -326,6 +326,7 @@ fn run(
     let mut tap_ok = true;
     let mut mute_on = mute.on();
     let mut tick = 0u32;
+    let mut changed: Option<(u32, u32)> = None;
     while !output.ivars().dead.load(std::sync::atomic::Ordering::Relaxed) {
         if tx.is_closed() {
             break;
@@ -333,6 +334,29 @@ fn run(
         tick = tick.wrapping_add(1);
         if tick % 5 == 0 {
             mute_on = mute.on();
+        }
+        // Another resolution picked on the Mac (System Settings > Displays) under the session:
+        // this stream went on at the old size, the picture scaled into it, while the pointer
+        // goes by the display's points: clicks landed beside the pointer (user 2026-12-08, a
+        // macOS guest from kRDPclient). The server answers a resize by activating the
+        // connection again and asking for updates() anew, at the size the display has then
+        // (display.rs): this capture ends here.
+        if let Some(now) = crate::vdisplay::screen_now(screen.id) {
+            if (now.width, now.height) != (screen.width, screen.height) {
+                // (seen twice, 200 ms apart: not a size the display passes through)
+                if changed == Some((now.width, now.height)) {
+                    info!(id = screen.id, w = now.width, h = now.height, "the display changed size: resize");
+                    let size = ironrdp_server::DesktopSize {
+                        width: now.width.min(u32::from(u16::MAX)) as u16,
+                        height: now.height.min(u32::from(u16::MAX)) as u16,
+                    };
+                    let _ = tx.blocking_send(DisplayUpdate::Resize(size));
+                    break;
+                }
+                changed = Some((now.width, now.height));
+            } else {
+                changed = None;
+            }
         }
         let want = tap_ok && mute_on;
         if want && tap.is_none() {
