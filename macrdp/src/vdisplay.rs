@@ -1,8 +1,10 @@
 //! The Mac's display takes the client's shape ("fit", settings.rs). A Mac without a monitor
 //! has one display of the system's own, 1920×1080 and no other mode (measured on a Mac mini
 //! M4, 2026-12-05), so a 16:10 client (a MacBook) shows bars. With "fit" on, a login puts a
-//! virtual display in its place: 1920×1080 or 1920×1200, whichever aspect ratio is nearer the
-//! client's. Two sizes and no more for now (user, 2026-12-05): `FITS`.
+//! virtual display in its place, of the size the client asks for at the login (`shape`: even
+//! numbers, between `LEAST` and `MOST`). It was 1920×1080 or 1920×1200, whichever was nearer the
+//! client's shape, until 2026-12-08 (user: the client says the resolution, kRDPclient gets a
+//! setting for it). What a client has to do is in docs/client-resolution.md.
 //!
 //! CGVirtualDisplay is CoreGraphics' own class but not in its headers (the programs that add
 //! displays to a Mac use it); it is reached by name, and a system without it leaves the display
@@ -44,22 +46,27 @@ unsafe extern "C" {
     fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayVendorNumber(display: u32) -> u32;
     fn CGDisplayModelNumber(display: u32) -> u32;
+    fn CGDisplayIsAsleep(display: u32) -> u32;
 }
 
-/// The sizes a fit chooses from (points; the virtual display is not HiDPI).
-const FITS: [(u32, u32); 2] = [(1920, 1080), (1920, 1200)];
+/// The smallest and the largest display a fit makes (points; the virtual display is not HiDPI).
+/// The largest is what kRDPclient says it decodes (keelOS::Video caps, 3840×2160).
+const LEAST: (u32, u32) = (800, 600);
+const MOST: (u32, u32) = (3840, 2160);
+/// What a client that names no size gets.
+const PLAIN: (u32, u32) = (1920, 1080);
 /// What the system's display of a Mac without a monitor says it is: 'unkn', 'virt'.
 const NO_MONITOR: (u32, u32) = (0x756e_6b6e, 0x7669_7274);
 /// What ours says it is: 'ke', 'mr'.
 const OURS: (u32, u32) = (0x6b65, 0x6d72);
 
-/// The one of `FITS` whose aspect ratio is nearest `want`'s.
+/// The display made for a client that asks for `want`: that size, within `LEAST`..`MOST`, in
+/// even numbers (H.264 wants them, and so does RDP of a desktop's width).
 fn shape(want: (u32, u32)) -> (u32, u32) {
     if want.0 == 0 || want.1 == 0 {
-        return FITS[0];
+        return PLAIN;
     }
-    let off = |(w, h): (u32, u32)| (f64::from(w) / f64::from(h) / (f64::from(want.0) / f64::from(want.1))).ln().abs();
-    FITS.into_iter().min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(FITS[0])
+    (want.0.clamp(LEAST.0, MOST.0) & !1, want.1.clamp(LEAST.1, MOST.1) & !1)
 }
 
 fn online() -> Vec<u32> {
@@ -106,6 +113,61 @@ fn settled(ok: impl Fn(Screen) -> bool) -> Option<Screen> {
     }
 }
 
+fn asleep() -> bool {
+    unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+}
+
+fn wait(until: Duration, done: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + until;
+    while !done() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+fn run(program: &str, args: &[&str]) {
+    use std::process::{Command, Stdio};
+    if let Err(e) = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
+        warn!("{program}: {e}");
+    }
+}
+
+/// Wake the display and wait until it is awake. Before the virtual display is made or changes
+/// size: a display that changed size ASLEEP and was woken after gave no picture to anybody who
+/// reads the screen (ScreenCaptureKit here, and macOS Screen Sharing beside it), awake or not,
+/// until it slept and woke once more (user 2026-12-08: a black window for 16 minutes; measured
+/// the day after, 2 of 2 asleep and 0 of 2 awake). The window server finishes such a wake in a
+/// millisecond and tells nobody.
+pub fn wake() {
+    if !asleep() {
+        return;
+    }
+    // (user activity, as display.rs declares it for the session; this one ends at once)
+    run("/usr/bin/caffeinate", &["-u", "-t", "1"]);
+    if wait(Duration::from_secs(5), || !asleep()) {
+        // (the wake goes on a little after the display says it is awake)
+        std::thread::sleep(Duration::from_millis(300));
+        info!("the display was asleep: woken");
+    } else {
+        warn!("the display was asleep and did not wake");
+    }
+}
+
+/// The display gives no picture (capture.rs: a capture that started and got no frame): put it
+/// to sleep and wake it, which is what brought the picture back each time it was measured
+/// (see `wake`). Nothing changes size in between.
+pub fn sleep_and_wake() {
+    run("/usr/bin/pmset", &["displaysleepnow"]);
+    if !wait(Duration::from_secs(5), asleep) {
+        warn!("the display did not go to sleep");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    wake();
+}
+
 /// A CGVirtualDisplay; the display is there for as long as this object is.
 struct Virtual(Retained<AnyObject>);
 // only ever touched under HELD's lock
@@ -115,7 +177,7 @@ impl Virtual {
     fn new() -> Option<Self> {
         let descriptor = AnyClass::get(c"CGVirtualDisplayDescriptor")?;
         let display = AnyClass::get(c"CGVirtualDisplay")?;
-        let (max_w, max_h) = FITS.iter().fold((0, 0), |m, s| (m.0.max(s.0), m.1.max(s.1)));
+        let (max_w, max_h) = MOST;
         unsafe {
             let d: Retained<AnyObject> = msg_send![descriptor, new];
             let _: () = msg_send![&*d, setName: &*NSString::from_str("hyperMAC")];
@@ -193,6 +255,9 @@ pub fn fit(want: (u32, u32)) -> Option<(Hold, Screen)> {
     match &held.display {
         Some((_, has)) if *has == size || held.sessions > 0 => {}
         Some((v, _)) => {
+            if fit_wakes() {
+                wake();
+            }
             if !v.set(size) {
                 warn!(?size, "fit: the virtual display did not take the size");
                 return None;
@@ -205,6 +270,9 @@ pub fn fit(want: (u32, u32)) -> Option<(Hold, Screen)> {
                 warn!("fit: this system makes no virtual display");
                 return None;
             };
+            if fit_wakes() {
+                wake();
+            }
             if !v.set(size) {
                 warn!(?size, "fit: the virtual display did not take the size");
                 return None;
@@ -224,6 +292,12 @@ pub fn fit(want: (u32, u32)) -> Option<(Hold, Screen)> {
     };
     held.sessions += 1;
     Some((Hold(()), screen))
+}
+
+/// MACRDP_FIT_WAKE=0: the size changes on a sleeping display as it did before (to see the
+/// capture's own way out of it, capture.rs).
+fn fit_wakes() -> bool {
+    std::env::var("MACRDP_FIT_WAKE").as_deref() != Ok("0")
 }
 
 /// What `fit` will make of a client that asks for `want`, without doing it: the size the
@@ -264,20 +338,17 @@ mod tests {
     use super::shape;
 
     #[test]
-    fn the_nearer_of_the_two() {
-        // a 13" MacBook Air: 1440×900 points, 2560×1600 pixels
-        assert_eq!(shape((1440, 900)), (1920, 1200));
-        assert_eq!(shape((2560, 1600)), (1920, 1200));
+    fn the_size_the_client_asks_for() {
         assert_eq!(shape((1920, 1080)), (1920, 1080));
-        assert_eq!(shape((2560, 1440)), (1920, 1080));
-        assert_eq!(shape((1366, 768)), (1920, 1080));
-        // 3:2 and 4:3 are nearer 16:10; an ultrawide is nearer 16:9
-        assert_eq!(shape((1500, 1000)), (1920, 1200));
-        assert_eq!(shape((1024, 768)), (1920, 1200));
-        assert_eq!(shape((3440, 1440)), (1920, 1080));
-        // windows between the two
-        assert_eq!(shape((1700, 1000)), (1920, 1080));
-        assert_eq!(shape((1650, 1000)), (1920, 1200));
+        assert_eq!(shape((1920, 1200)), (1920, 1200));
+        assert_eq!(shape((2560, 1440)), (2560, 1440));
+        assert_eq!(shape((1440, 900)), (1440, 900));
+        // odd numbers go down to even ones (a client's window)
+        assert_eq!(shape((1521, 905)), (1520, 904));
+        // within what is made
+        assert_eq!(shape((320, 200)), (800, 600));
+        assert_eq!(shape((8192, 8192)), (3840, 2160));
+        assert_eq!(shape((5120, 1440)), (3840, 1440));
         assert_eq!(shape((0, 0)), (1920, 1080));
     }
 }

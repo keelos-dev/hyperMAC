@@ -327,6 +327,7 @@ fn run(
     let mut mute_on = mute.on();
     let mut tick = 0u32;
     let mut changed: Option<(u32, u32)> = None;
+    let mut no_picture: Option<u32> = None;
     while !output.ivars().dead.load(std::sync::atomic::Ordering::Relaxed) {
         if tx.is_closed() {
             break;
@@ -334,6 +335,25 @@ fn run(
         tick = tick.wrapping_add(1);
         if tick % 5 == 0 {
             mute_on = mute.on();
+        }
+        // A capture that started always gets a first picture within half a second, of a still
+        // screen too. None after three: the display is in the state vdisplay.rs `wake` tells
+        // of (or another like it), where the client sat at a black window with nothing in this
+        // log. Said here, and the display sleeps and wakes once, which brought the picture
+        // back to this same stream when measured.
+        if tick == 15 && !output.ivars().pictures.load(std::sync::atomic::Ordering::Relaxed) {
+            warn!(id = screen.id, "capturing, but no picture from the display in 3 s: the display sleeps and wakes");
+            crate::vdisplay::sleep_and_wake();
+            no_picture = Some(tick);
+        }
+        if let Some(at) = no_picture {
+            if output.ivars().pictures.load(std::sync::atomic::Ordering::Relaxed) {
+                info!("the picture came back");
+                no_picture = None;
+            } else if tick == at + 25 {
+                warn!(id = screen.id, "still no picture from the display: this session ends (the client connects again)");
+                break;
+            }
         }
         // Another resolution picked on the Mac (System Settings > Displays) under the session:
         // this stream went on at the old size, the picture scaled into it, while the pointer
@@ -408,6 +428,8 @@ fn run(
 struct Ivars {
     tx: tokio::sync::mpsc::Sender<DisplayUpdate>,
     dead: std::sync::atomic::AtomicBool,
+    /// a picture came (the run loop's watch for a display that gives none)
+    pictures: std::sync::atomic::AtomicBool,
     /// keelOS::Video of this connection: frames go to VideoToolbox instead of as bitmaps
     /// while the client runs a stream (video.rs). None: bitmaps only (mstsc).
     video: Option<crate::video::Video>,
@@ -466,6 +488,7 @@ impl Output {
         let this = Self::alloc().set_ivars(Ivars {
             tx,
             dead: std::sync::atomic::AtomicBool::new(false),
+            pictures: std::sync::atomic::AtomicBool::new(false),
             video,
             encoder: Mutex::new(None),
             sound,
@@ -519,6 +542,7 @@ impl Output {
         let Some(pb) = (unsafe { sb.image_buffer() }) else {
             return Ok(()); // status-only sample (started/stopped/idle)
         };
+        self.ivars().pictures.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(v) = &self.ivars().video {
             let (w, h) = unsafe { (CVPixelBufferGetWidth(&pb) as u32, CVPixelBufferGetHeight(&pb) as u32) };
             // (this Mac's own desktop is never a screen of few colours: always H.264)

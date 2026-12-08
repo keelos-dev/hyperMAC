@@ -128,7 +128,7 @@ impl RdpServerInputHandler for BoxedInput {
 
 /// The connection's display, and the size the client has to be told once the picture starts:
 /// with "fit" on the client's own size is negotiated (lib.rs), and a display that is another
-/// size than that (the Mac's has two sizes to choose from, a VM's is the guest's) says so
+/// size than that (the Mac's is within limits or held by another session, a VM's is the guest's) says so
 /// with a resize before its first picture.
 pub(crate) struct BoxedDisplay(pub Box<dyn RdpServerDisplay>, pub Option<ironrdp_server::DesktopSize>);
 

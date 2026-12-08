@@ -1301,9 +1301,9 @@ fn page_main(root: &NSStackView) {
                 Some(("rectangle.arrowtriangle.2.inward", NSColor::systemIndigoColor())),
                 t("显示器跟随客户端比例", "Display takes the client's shape", "ディスプレイをクライアントの比率に合わせる"),
                 Some(t(
-                    "没接显示器的 Mac：连接时按客户端比例用 1920×1080 或 1920×1200 的虚拟显示器；下次连接起生效",
-                    "A Mac without a monitor gets a virtual display of the client's shape at a login, 1920×1080 or 1920×1200; from the next connection on",
-                    "モニタのないMac：接続時にクライアントの比率に合わせて 1920×1080 か 1920×1200 の仮想ディスプレイを使います。次の接続から有効",
+                    "没接显示器的 Mac：连接时按客户端要的分辨率建虚拟显示器（800×600 到 3840×2160）；下次连接起生效",
+                    "A Mac without a monitor gets a virtual display of the resolution the client asks for at a login (800×600 to 3840×2160); from the next connection on",
+                    "モニタのないMac：接続時にクライアントが指定した解像度（800×600〜3840×2160）の仮想ディスプレイを使います。次の接続から有効",
                 )),
                 Some(&switch(crate::settings::fit(&st), set("fit"))),
             ),

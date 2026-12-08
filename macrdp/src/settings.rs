@@ -53,7 +53,7 @@ pub fn host_desktop(state: &Path) -> bool {
 }
 
 /// "fit" (missing = off): on a Mac without a monitor, a login puts a virtual display of the
-/// client's shape (1920×1080 or 1920×1200) in place of the Mac's own 1920×1080 (vdisplay.rs).
+/// client's size (what it asks for at the login, 800×600 to 3840×2160) in place of the Mac's own 1920×1080 (vdisplay.rs).
 /// Read at each connection.
 pub fn fit(state: &Path) -> bool {
     match std::env::var("MACRDP_FIT") {
