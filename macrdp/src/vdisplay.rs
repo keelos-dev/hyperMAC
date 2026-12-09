@@ -145,8 +145,30 @@ pub fn wake() {
     if !asleep() {
         return;
     }
-    // (user activity, as display.rs declares it for the session; this one ends at once)
-    run("/usr/bin/caffeinate", &["-u", "-t", "1"]);
+    // User activity wakes it, and "no display sleep" goes with it for 20 s, until the session
+    // holds its own (display.rs: after the login's first picture is asked for). Activity alone,
+    // for a second, was not enough: the moment it lapsed powerd asked for the display to go
+    // off again ("Time to turn off display"), the session's hold a second later did not take
+    // that back, and 10 s on the display slept under the session, which ended ("the system
+    // stopped the capture", user 2026-12-09: the first login of the day came up, then dropped
+    // and connected again).
+    {
+        use std::process::{Command, Stdio};
+        match Command::new("/usr/bin/caffeinate")
+            .args(["-d", "-u", "-t", "20"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut c) => {
+                std::thread::spawn(move || {
+                    let _ = c.wait();
+                });
+            }
+            Err(e) => warn!("caffeinate: {e}"),
+        }
+    }
     if wait(Duration::from_secs(5), || !asleep()) {
         // (the wake goes on a little after the display says it is awake)
         std::thread::sleep(Duration::from_millis(300));
