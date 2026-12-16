@@ -46,6 +46,8 @@ struct Inner {
     wait: Mutex<Option<std::sync::mpsc::Sender<Option<Vec<u8>>>>>,
     /// the Mac's files as the client was last sent them: it asks for one by its number there
     sent: Mutex<Vec<PathBuf>>,
+    /// the mark of the client's copy that is being taken (`on_remote_copy`)
+    mark: Mutex<Option<String>>,
     /// the lists the client holds for a paste, by the lock's number (`on_lock`): a paste
     /// that is under way reads on from its own list when something else is copied on the Mac
     locked: Mutex<std::collections::HashMap<u32, Vec<PathBuf>>>,
@@ -366,6 +368,13 @@ fn fetch() -> Option<(Vec<u8>, Option<Vec<u8>>)> {
 /// Connections from other addresses are still offered it (copy on one PC, paste on another).
 static FROM_CLIENT: Mutex<Option<(isize, std::net::IpAddr)>> = Mutex::new(None);
 
+/// The mark a client's copy came with (origin.rs), and the pasteboard's changeCount with that
+/// copy on it: it goes on to the other clients with the same mark.
+static MARK: Mutex<Option<(isize, String)>> = Mutex::new(None);
+
+/// One client's copy is taken at a time: the same one may come from two of them at once.
+static TAKING: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Text,
@@ -381,6 +390,11 @@ enum Kind {
 /// the client maps it by name).
 fn png_id() -> ClipboardFormatId {
     ClipboardFormatId::new(0xC0F0)
+}
+
+/// The id of the mark's format in our own format lists.
+fn mark_id() -> ClipboardFormatId {
+    ClipboardFormatId::new(0xC0F1)
 }
 
 /// One connection's clipboard; the watcher thread holds a Weak and ends with it.
@@ -429,6 +443,7 @@ impl Clip {
             peer: peer.to_canonical(),
             wait: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
+            mark: Mutex::new(None),
             locked: Mutex::new(std::collections::HashMap::new()),
         }));
         let weak = Arc::downgrade(&c.0);
@@ -484,8 +499,32 @@ impl Clip {
             formats.push(ClipboardFormat::new(png_id()).with_name(ClipboardFormatName::new_static("PNG")));
         }
         if !formats.is_empty() {
+            let mark = MARK.lock().unwrap().as_ref().filter(|(count, _)| *count == now).map(|(_, mark)| mark.clone());
+            let mark = mark.unwrap_or_else(|| crate::origin::mark(now));
+            formats.push(ClipboardFormat::new(mark_id()).with_name(ClipboardFormatName::new(mark)));
             debug!(n = formats.len(), "CLIPRDR: offering the Mac's clipboard");
             self.send(ClipboardMessage::SendInitiateCopy(formats));
+        }
+    }
+
+    /// The client's copy is on the pasteboard, at `count`: whose it is and its mark.
+    fn taken(&self, count: isize) {
+        let mark = self.0.mark.lock().unwrap().clone();
+        *MARK.lock().unwrap() = mark.map(|mark| (count, mark));
+        *FROM_CLIENT.lock().unwrap() = Some((count, self.0.peer));
+    }
+
+    /// The copy with this mark is on the pasteboard, and not from this connection (which,
+    /// offering it again, may have new ids for its formats).
+    fn is_here_already(&self, mark: &str) -> bool {
+        let now = change_count();
+        if !MARK.lock().unwrap().as_ref().is_some_and(|(count, here)| *count == now && here == mark) {
+            return false;
+        }
+        match PENDING.lock().unwrap().as_ref().filter(|p| p.count == now) {
+            // a picture that is only promised: good for as long as the client that has it is there
+            Some(p) => p.fetched.is_some() || p.inner.upgrade().is_some_and(|inner| !Arc::ptr_eq(&inner, &self.0)),
+            None => true,
         }
     }
 
@@ -502,7 +541,7 @@ impl Clip {
         let count = pb.changeCount();
         self.0.seen.store(count, Ordering::Relaxed);
         drop(_g);
-        *FROM_CLIENT.lock().unwrap() = Some((count, self.0.peer));
+        self.taken(count);
         info!(chars = text.chars().count(), "CLIPRDR: the client's text is on the Mac's clipboard");
     }
 
@@ -513,7 +552,7 @@ impl Clip {
             return;
         };
         self.0.seen.store(count, Ordering::Relaxed);
-        *FROM_CLIENT.lock().unwrap() = Some((count, self.0.peer));
+        self.taken(count);
         info!(files = remote.count(), bytes = remote.bytes(), "CLIPRDR: the client copied files: on the Mac's clipboard as a promise");
     }
 
@@ -526,7 +565,7 @@ impl Clip {
         match count {
             Some(c) => {
                 self.0.seen.store(c, Ordering::Relaxed);
-                *FROM_CLIENT.lock().unwrap() = Some((c, self.0.peer));
+                self.taken(c);
                 info!(bytes = data.len(), ?kind, "CLIPRDR: the client's picture is on the Mac's clipboard");
             }
             None => warn!(bytes = data.len(), ?kind, "CLIPRDR: could not take the client's picture"),
@@ -647,6 +686,15 @@ impl CliprdrBackend for Backend {
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
 
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
+        let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = crate::origin::of(formats.iter().filter_map(|f| f.name()).map(ClipboardFormatName::value));
+        if let Some(mark) = mark
+            && (crate::origin::is_own(mark) || self.0.is_here_already(mark))
+        {
+            debug!(mark, "CLIPRDR: the client offers a copy that is here already: not taken");
+            return;
+        }
+        *self.0 .0.mark.lock().unwrap() = mark.map(str::to_owned);
         let has = |id: ClipboardFormatId| formats.iter().any(|f| f.id() == id);
         let text = [ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_TEXT, ClipboardFormatId::CF_OEMTEXT]
             .into_iter()
@@ -692,7 +740,7 @@ impl CliprdrBackend for Backend {
                     p.count = count;
                 }
                 self.0 .0.seen.store(count, Ordering::Relaxed);
-                *FROM_CLIENT.lock().unwrap() = Some((count, self.0 .0.peer));
+                self.0.taken(count);
                 info!(?kind, "CLIPRDR: the client copied a picture: on the Mac's clipboard as a promise");
             }
             None => debug!(n = formats.len(), "CLIPRDR: the client copied nothing we take (files?)"),
@@ -813,6 +861,7 @@ mod pasteboard_tests {
             peer: "192.168.1.10".parse().unwrap(),
             wait: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
+            mark: Mutex::new(None),
             locked: Mutex::new(std::collections::HashMap::new()),
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

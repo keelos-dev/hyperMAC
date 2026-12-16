@@ -11,6 +11,8 @@
 //! objc2-core-video, block signatures). The structure is the deliverable.
 
 use std::num::{NonZeroU16, NonZeroUsize};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -220,13 +222,137 @@ pub fn start(
     Ok(rx)
 }
 
-fn run(
+/// The picture's way in: ScreenCaptureKit's stream, or CoreGraphics' display stream when
+/// ScreenCaptureKit does not answer (`open`).
+enum Source {
+    Sck(Retained<SCStream>),
+    Cg(CgStream),
+}
+
+/// Threads left inside ScreenCaptureKit past SCK_WAIT. While there is one, a new capture does
+/// not go in after it (it would wait the same wait, and leave a thread more).
+static SCK_STUCK: AtomicUsize = AtomicUsize::new(0);
+
+/// How long ScreenCaptureKit has to give a running stream. It takes tens of ms, two seconds
+/// more for a display that has just come; the watchdog's stacks (STEP_SLOW) are written first.
+const SCK_WAIT: Duration = Duration::from_secs(6);
+
+/// Between the capture's thread and the one it sent into ScreenCaptureKit: who has the result.
+enum Hand {
+    Open,
+    /// the capture's thread went on without it
+    Left,
+    /// the result is in the channel
+    Done,
+}
+
+/// `work` on a thread of its own, and its result if it has one within `wait`. If not: None,
+/// `stuck` counts one more until `work` does come back, the flag `work` was given says so
+/// (it may stop early), and what it comes back with goes to `late` on its thread.
+fn within<T: Send + 'static>(
+    wait: Duration,
+    stuck: &'static AtomicUsize,
+    work: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<T> + Send + 'static,
+    late: impl FnOnce(anyhow::Result<T>) + Send + 'static,
+) -> anyhow::Result<Option<T>> {
+    let off = Arc::new(AtomicBool::new(false));
+    let hand = Arc::new(Mutex::new(Hand::Open));
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    {
+        let (off, hand) = (off.clone(), hand.clone());
+        std::thread::Builder::new().name("capture-sck".into()).spawn(move || {
+            let r = work(off);
+            let mut h = hand.lock().unwrap();
+            if matches!(*h, Hand::Open) {
+                *h = Hand::Done;
+                let _ = rtx.send(r);
+                return;
+            }
+            drop(h);
+            late(r);
+            stuck.fetch_sub(1, Ordering::Relaxed);
+        })?;
+    }
+    match rrx.recv_timeout(wait) {
+        Ok(r) => Ok(Some(r?)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("the ScreenCaptureKit thread ended without a word"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let mut h = hand.lock().unwrap();
+            if matches!(*h, Hand::Done) {
+                drop(h);
+                return Ok(Some(rrx.recv().context("the ScreenCaptureKit thread's result")??));
+            }
+            *h = Hand::Left;
+            off.store(true, Ordering::Relaxed);
+            stuck.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+}
+
+/// A running stream for `screen`.
+///
+/// 2026-12-11: coreaudiod stopped answering (its log: "StartIOThread ... Error: 0x3C", then one
+/// line a minute). -[SCStream initWithFilter:configuration:delegate:] asks it for the default
+/// audio device (CMAudioDeviceClockCreate, with or without capturesAudio: there is no branch
+/// around the call) and stayed in that message for two minutes and more: every login ended
+/// without a picture, a restart of this service changed nothing, the user restarted the Mac.
+/// So ScreenCaptureKit works on a thread of its own, and when it has no stream after SCK_WAIT
+/// the picture comes through CGDisplayStream instead, which goes to replayd without a call
+/// into CoreAudio in this process: the same frames, no sound, no tap.
+/// MACRDP_CAPTURE=cg takes that way at once (to try it).
+fn open(
+    screen: Screen,
+    tx: &tokio::sync::mpsc::Sender<DisplayUpdate>,
+    video: &Option<crate::video::Video>,
+    sound: &Option<crate::sound::Sound>,
+    steps: &Steps,
+) -> anyhow::Result<(Source, Retained<Output>)> {
+    let asked = std::env::var("MACRDP_CAPTURE").is_ok_and(|v| v == "cg");
+    if asked {
+        info!("MACRDP_CAPTURE=cg: the picture through CGDisplayStream");
+    } else if SCK_STUCK.load(Ordering::Relaxed) > 0 {
+        warn!("capture: ScreenCaptureKit still has not answered an earlier session: the picture through CGDisplayStream");
+    } else {
+        let (tx, video, sound) = (tx.clone(), video.clone(), sound.clone());
+        let got = within(
+            SCK_WAIT,
+            &SCK_STUCK,
+            move |off| sck_start(screen, tx, video, sound, off).map(SendCell),
+            |r| match r {
+                Ok(c) => {
+                    unsafe { c.0 .0.stopCaptureWithCompletionHandler(None) };
+                    info!("capture: ScreenCaptureKit answered after all: the next session has it again, with sound");
+                }
+                Err(e) => warn!("capture: ScreenCaptureKit, left behind, came back with: {e:#}"),
+            },
+        )?;
+        if let Some(c) = got {
+            return Ok((Source::Sck(c.0 .0), c.0 .1));
+        }
+        warn!(
+            secs = SCK_WAIT.as_secs(),
+            "capture: no stream from ScreenCaptureKit (coreaudiod not answering? `sudo killall coreaudiod` restarts it): \
+             the picture through CGDisplayStream, without sound, for this session"
+        );
+    }
+    let output = Output::new(tx.clone(), video.clone(), None, Arc::new(AtomicBool::new(false)));
+    let rate = video.as_ref().map_or(fps(), |v| v.fps());
+    let stream = steps.step("display stream", || cg_start(screen, &output, rate))?;
+    steps.report();
+    info!(id = screen.id, w = screen.width, h = screen.height, "capturing (CGDisplayStream)");
+    Ok((Source::Cg(stream), output))
+}
+
+/// ScreenCaptureKit's stream for `screen`, started. `off`: the capture's thread no longer
+/// waits for it (`open`); the output then passes nothing on.
+fn sck_start(
     screen: Screen,
     tx: tokio::sync::mpsc::Sender<DisplayUpdate>,
     video: Option<crate::video::Video>,
     sound: Option<crate::sound::Sound>,
-    mute: crate::tap::MuteSwitch,
-) -> anyhow::Result<()> {
+    off: Arc<AtomicBool>,
+) -> anyhow::Result<(Retained<SCStream>, Retained<Output>)> {
     let steps = Steps::new();
     let _end = StepsEnd(steps.clone());
     // The SCDisplay for this capture, fetched here so the Retained object can be moved
@@ -273,7 +399,7 @@ fn run(
         }
     });
     let with_sound = sound.is_some();
-    let output = Output::new(tx.clone(), video, sound);
+    let output = Output::new(tx.clone(), video, sound, off.clone());
     let queue = DispatchQueue::new("hypermac.capture", None);
     let stream = steps.step("stream init", || unsafe {
         SCStream::initWithFilter_configuration_delegate(
@@ -303,6 +429,10 @@ fn run(
                 .map_err(|e| anyhow!("addStreamOutput(audio): {}", e.localizedDescription()))
         })?;
     }
+    // (the capture's thread went on without this one meanwhile: no second stream)
+    if off.load(Ordering::Relaxed) {
+        bail!("left behind before startCapture");
+    }
     let (start_tx, start_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let block = RcBlock::new(move |error: *mut NSError| {
         let _ = start_tx.send(match unsafe { error.as_ref() } {
@@ -315,6 +445,137 @@ fn run(
     steps.report();
     started.context("startCapture did not answer")?.map_err(|e| anyhow!("startCapture: {e}"))?;
     info!(id = screen.id, w = screen.width, h = screen.height, "capturing");
+    Ok((stream, output))
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplayStreamCreateWithDispatchQueue(
+        display: u32,
+        width: usize,
+        height: usize,
+        pixel_format: i32,
+        properties: *const c_void,
+        queue: *const c_void,
+        handler: &block2::DynBlock<dyn Fn(i32, u64, *mut c_void, *mut c_void)>,
+    ) -> *mut c_void;
+    fn CGDisplayStreamStart(stream: *mut c_void) -> i32;
+    fn CGDisplayStreamStop(stream: *mut c_void) -> i32;
+    static kCGDisplayStreamShowCursor: *const c_void;
+    static kCGDisplayStreamMinimumFrameTime: *const c_void;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVPixelBufferCreateWithIOSurface(
+        allocator: *const c_void,
+        surface: *mut c_void,
+        attributes: *const c_void,
+        out: *mut *mut objc2_core_video::CVPixelBuffer,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+/// A started CGDisplayStream; stopped and released when dropped.
+struct CgStream(*mut c_void);
+
+impl Drop for CgStream {
+    fn drop(&mut self) {
+        unsafe {
+            CGDisplayStreamStop(self.0);
+            CFRelease(self.0);
+        }
+    }
+}
+
+/// `screen` through CoreGraphics' display stream (deprecated since macOS 14, there and working
+/// on 27.2: measured before this was written), its frames to `output` like ScreenCaptureKit's.
+/// Each frame is an IOSurface the stream uses again; the CVPixelBuffer made around it holds a
+/// use count on it for as long as the encoder keeps the buffer (measured: 0, 1, 0).
+/// (`cg_tests`, run by hand, see a bitmap and an H.264 frame come out of it.)
+fn cg_start(screen: Screen, output: &Retained<Output>, rate: i32) -> anyhow::Result<CgStream> {
+    let out = output.clone();
+    cg_stream(screen, rate, move |pb| match pb {
+        Some(pb) => {
+            if let Err(e) = out.picture(pb) {
+                debug!("frame: {e:#}");
+            }
+        }
+        None => out.ivars().dead.store(true, Ordering::Relaxed),
+    })
+}
+
+/// The display stream itself: each frame to `frame`, None when the system stopped the stream
+/// (also after this side's own stop).
+fn cg_stream(
+    screen: Screen,
+    rate: i32,
+    frame: impl Fn(Option<&objc2_core_video::CVPixelBuffer>) + 'static,
+) -> anyhow::Result<CgStream> {
+    use objc2_foundation::{NSDictionary, NSNumber, NSString};
+    let block = RcBlock::new(move |status: i32, _time: u64, surface: *mut c_void, _update: *mut c_void| {
+        match status {
+            // kCGDisplayStreamFrameStatusFrameComplete
+            0 if !surface.is_null() => {
+                let mut pb = std::ptr::null_mut();
+                let st = unsafe { CVPixelBufferCreateWithIOSurface(std::ptr::null(), surface, std::ptr::null(), &mut pb) };
+                let Some(pb) = std::ptr::NonNull::new(pb).filter(|_| st == 0) else {
+                    debug!("frame: CVPixelBufferCreateWithIOSurface {st}");
+                    return;
+                };
+                let pb = unsafe { objc2_core_foundation::CFRetained::from_raw(pb) };
+                frame(Some(&pb));
+            }
+            // kCGDisplayStreamFrameStatusStopped
+            3 => frame(None),
+            _ => {}
+        }
+    });
+    // the client draws the pointer itself (cursor.rs)
+    let (cursor, frame_time) = (NSNumber::new_bool(false), NSNumber::new_f64(1.0 / f64::from(rate.max(1))));
+    let keys: [&NSString; 2] = unsafe {
+        [&*(kCGDisplayStreamShowCursor as *const NSString), &*(kCGDisplayStreamMinimumFrameTime as *const NSString)]
+    };
+    let properties = NSDictionary::from_slices(&keys, &[&*cursor, &*frame_time]);
+    let queue = DispatchQueue::new("hypermac.capture.cg", None);
+    let stream = unsafe {
+        CGDisplayStreamCreateWithDispatchQueue(
+            screen.id,
+            screen.width as usize,
+            screen.height as usize,
+            kCVPixelFormatType_32BGRA as i32,
+            Retained::as_ptr(&properties) as *const c_void,
+            &*queue as *const DispatchQueue as *const c_void,
+            &block,
+        )
+    };
+    if stream.is_null() {
+        bail!("CGDisplayStream: no stream for display {} (gone, or Screen Recording not allowed)", screen.id);
+    }
+    let stream = CgStream(stream);
+    let st = unsafe { CGDisplayStreamStart(stream.0) };
+    if st != 0 {
+        bail!("CGDisplayStreamStart: {st}");
+    }
+    Ok(stream)
+}
+
+fn run(
+    screen: Screen,
+    tx: tokio::sync::mpsc::Sender<DisplayUpdate>,
+    video: Option<crate::video::Video>,
+    sound: Option<crate::sound::Sound>,
+    mute: crate::tap::MuteSwitch,
+) -> anyhow::Result<()> {
+    let steps = Steps::new();
+    let _end = StepsEnd(steps.clone());
+    let (source, output) = open(screen, &tx, &video, &sound, &steps)?;
+    // (no CoreAudio in a session on the other way in: the tap's calls go to the same coreaudiod)
+    let other_way = matches!(source, Source::Cg(_));
 
     // Hold the stream until the connection is done with it: the frame callback notices
     // the receiver is gone (send fails) and flips `dead`.
@@ -323,7 +584,7 @@ fn run(
     // whether or not the client takes sound; ScreenCaptureKit's audio above is the fallback.
     let sound = output.ivars().sound.clone();
     let mut tap: Option<crate::tap::Tap> = None;
-    let mut tap_ok = true;
+    let mut tap_ok = !other_way;
     let mut mute_on = mute.on();
     let mut tick = 0u32;
     let mut changed: Option<(u32, u32)> = None;
@@ -414,12 +675,17 @@ fn run(
         s.set_tapped(false);
     }
     steps.step("CoreAudio tap (closing)", || drop(tap));
-    let block = RcBlock::new(move |error: *mut NSError| {
-        if let Some(e) = unsafe { error.as_ref() } {
-            debug!("stopCapture: {}", unsafe { e.localizedDescription() });
+    match source {
+        Source::Sck(stream) => {
+            let block = RcBlock::new(move |error: *mut NSError| {
+                if let Some(e) = unsafe { error.as_ref() } {
+                    debug!("stopCapture: {}", unsafe { e.localizedDescription() });
+                }
+            });
+            steps.step("stopCapture (the call)", || unsafe { stream.stopCaptureWithCompletionHandler(Some(&block)) });
         }
-    });
-    steps.step("stopCapture (the call)", || unsafe { stream.stopCaptureWithCompletionHandler(Some(&block)) });
+        Source::Cg(stream) => steps.step("display stream (closing)", || drop(stream)),
+    }
     steps.report();
     info!(id = screen.id, "capture stopped");
     Ok(())
@@ -438,8 +704,10 @@ struct Ivars {
     encoder: Mutex<Option<(crate::encoder::Encoder, u32)>>,
     /// RDPSND of this connection: the stream's audio samples go here (sound.rs).
     sound: Option<crate::sound::Sound>,
-    /// when the last bitmap went out (frame(): their rate is fps() whatever the capture's is)
+    /// when the last bitmap went out (picture(): their rate is fps() whatever the capture's is)
     bitmap_at: Mutex<Option<std::time::Instant>>,
+    /// this stream came too late, the session has another (`open`): nothing is passed on
+    off: Arc<AtomicBool>,
 }
 
 define_class!(
@@ -466,6 +734,9 @@ define_class!(
     unsafe impl SCStreamOutput for Output {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         fn stream_did_output(&self, _stream: &SCStream, sample_buffer: &CMSampleBuffer, kind: SCStreamOutputType) {
+            if self.ivars().off.load(Ordering::Relaxed) {
+                return;
+            }
             if kind == SCStreamOutputType::Screen {
                 if let Err(e) = self.frame(sample_buffer) {
                     debug!("frame: {e:#}");
@@ -484,6 +755,7 @@ impl Output {
         tx: tokio::sync::mpsc::Sender<DisplayUpdate>,
         video: Option<crate::video::Video>,
         sound: Option<crate::sound::Sound>,
+        off: Arc<AtomicBool>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars {
             tx,
@@ -493,6 +765,7 @@ impl Output {
             encoder: Mutex::new(None),
             sound,
             bitmap_at: Mutex::new(None),
+            off,
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -534,14 +807,18 @@ impl Output {
         Ok(())
     }
 
-    /// One frame: to VideoToolbox when the client runs a keelOS::Video stream (the
-    /// CVPixelBuffer as it is, zero copy), else a full-screen BitmapUpdate, tightly
-    /// packed. Frames without an image buffer (status-only) are skipped; a full channel
-    /// drops the frame (the client is behind, a newer one follows).
+    /// One of ScreenCaptureKit's samples; those without an image buffer (status-only) are skipped.
     fn frame(&self, sb: &CMSampleBuffer) -> anyhow::Result<()> {
         let Some(pb) = (unsafe { sb.image_buffer() }) else {
             return Ok(()); // status-only sample (started/stopped/idle)
         };
+        self.picture(&pb)
+    }
+
+    /// One frame: to VideoToolbox when the client runs a keelOS::Video stream (the
+    /// CVPixelBuffer as it is, zero copy), else a full-screen BitmapUpdate, tightly
+    /// packed. A full channel drops the frame (the client is behind, a newer one follows).
+    fn picture(&self, pb: &objc2_core_video::CVPixelBuffer) -> anyhow::Result<()> {
         self.ivars().pictures.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(v) = &self.ivars().video {
             let (w, h) = unsafe { (CVPixelBufferGetWidth(&pb) as u32, CVPixelBufferGetHeight(&pb) as u32) };
@@ -642,6 +919,107 @@ impl Output {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod within_tests {
+    use super::*;
+
+    /// In time: the result, nothing counted, `late` not called.
+    #[test]
+    fn in_time() {
+        static STUCK: AtomicUsize = AtomicUsize::new(0);
+        let r = within(Duration::from_secs(2), &STUCK, |_| Ok(7), |_| panic!("late")).unwrap();
+        assert_eq!(r, Some(7));
+        assert_eq!(STUCK.load(Ordering::Relaxed), 0);
+        let e = within(Duration::from_secs(2), &STUCK, |_| -> anyhow::Result<u8> { bail!("no") }, |_| panic!("late"));
+        assert!(e.is_err());
+    }
+
+    /// Too late: None at once after the wait, counted while the work is still out and told
+    /// through its flag; its result goes to `late`, and the count is back at 0.
+    #[test]
+    fn too_late() {
+        static STUCK: AtomicUsize = AtomicUsize::new(0);
+        let (ltx, lrx) = std::sync::mpsc::channel();
+        let t = Instant::now();
+        let r = within(
+            Duration::from_millis(100),
+            &STUCK,
+            |off| {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(off.load(Ordering::Relaxed))
+            },
+            move |r| ltx.send(r.unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r, None);
+        assert!(t.elapsed() < Duration::from_millis(400));
+        assert_eq!(STUCK.load(Ordering::Relaxed), 1);
+        // (the work saw that it was left behind)
+        assert!(lrx.recv_timeout(Duration::from_secs(3)).unwrap());
+        for _ in 0..100 {
+            if STUCK.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("still counted as stuck");
+    }
+}
+
+/// On the real system (Screen Recording allowed for whoever runs the test): --ignored.
+#[cfg(test)]
+mod cg_tests {
+    use super::*;
+
+    fn main_screen() -> Screen {
+        let id = objc2_core_graphics::CGMainDisplayID();
+        crate::vdisplay::screen_now(id).expect("the main display")
+    }
+
+    /// The other way in gives the session a full-screen bitmap of the display's size.
+    #[test]
+    #[ignore]
+    fn cg_gives_a_bitmap() {
+        let screen = main_screen();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(DEPTH);
+        let output = Output::new(tx, None, None, Arc::new(AtomicBool::new(false)));
+        let stream = cg_start(screen, &output, 30).unwrap();
+        let t = Instant::now();
+        let got = loop {
+            match rx.try_recv() {
+                Ok(DisplayUpdate::Bitmap(b)) => break b,
+                _ if t.elapsed() > Duration::from_secs(5) => panic!("no bitmap in 5 s"),
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        assert_eq!((u32::from(got.width.get()), u32::from(got.height.get())), (screen.width, screen.height));
+        assert_eq!(got.data.len(), (screen.width * screen.height * 4) as usize);
+        // (a picture, not one colour: some byte differs from the first pixel's)
+        assert!(got.data.chunks_exact(4).any(|p| p[..3] != got.data[..3]), "one flat colour");
+        assert!(output.ivars().pictures.load(Ordering::Relaxed));
+        drop(stream);
+    }
+
+    /// VideoToolbox takes the stream's IOSurface-backed buffers: an H.264 key frame comes out.
+    #[test]
+    #[ignore]
+    fn cg_frames_encode() {
+        let screen = main_screen();
+        let (enc, out) = crate::encoder::Encoder::new(screen.width, screen.height, 30, 6000).unwrap();
+        let first = AtomicBool::new(true);
+        let stream = cg_stream(screen, 30, move |pb| {
+            if let Some(pb) = pb {
+                enc.encode(pb, crate::video::now_us(), first.swap(false, Ordering::Relaxed)).unwrap();
+            }
+        })
+        .unwrap();
+        let f = out.recv_timeout(Duration::from_secs(5)).expect("an encoded frame in 5 s");
+        assert!(f.key);
+        assert!(f.data.len() > 100, "{} bytes", f.data.len());
+        drop(stream);
     }
 }
 
