@@ -11,6 +11,11 @@ hyperMAC's own changes to IronRDP, applied after ironrdp-keel.patch (tools/vendo
   so the session starts at the display's size. Negotiating the client's own size and resizing
   after the login left kRDPclient without its keelOS::Video channel (2026-12-05).
 
+- ironrdp-cliprdr, ironrdp-server: `ClipboardMessage::SendInitiateMarkedFileCopy` and
+  `Cliprdr::initiate_marked_file_copy`: a file list with one more format beside it, a name with
+  no data, for the mark that says where a copy was made (docs/clipboard-origin.md). kRDPclient's
+  patch has the same.
+
 --- a/crates/ironrdp-server/src/encoder/mod.rs
 +++ b/crates/ironrdp-server/src/encoder/mod.rs
 @@ -241,6 +241,13 @@
@@ -101,3 +106,83 @@ hyperMAC's own changes to IronRDP, applied after ironrdp-keel.patch (tools/vendo
                          if client_size != self.desktop_size {
                              debug!(
                                  requested = ?DesktopSize { width: requested_width, height: requested_height },
+--- a/crates/ironrdp-cliprdr/src/backend.rs
++++ b/crates/ironrdp-cliprdr/src/backend.rs
+@@ -50,6 +50,10 @@ pub enum ClipboardMessage {
+     /// later `FileContentsRequest`s from the remote can be serviced.
+     SendInitiateFileCopy(Vec<FileDescriptor>),
+ 
++    /// hyperMAC: [`ClipboardMessage::SendInitiateFileCopy`] with one more format beside the
++    /// files, which has a name and no data (where the copy was made).
++    SendInitiateMarkedFileCopy(Vec<FileDescriptor>, crate::pdu::ClipboardFormatName),
++
+     /// Failure received from the OS clipboard event loop.
+     ///
+     /// Client implementation should log/display this error.
+--- a/crates/ironrdp-cliprdr/src/lib.rs
++++ b/crates/ironrdp-cliprdr/src/lib.rs
+@@ -1538,6 +1538,16 @@ impl<R: Role> Cliprdr<R> {
+     ///
+     /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/9c01c966-e09b-438d-9391-ce31f3caddc3
+     pub fn initiate_file_copy(&mut self, files: Vec<FileDescriptor>) -> PduResult<CliprdrSvcMessages<R>> {
++        self.initiate_marked_file_copy(files, None)
++    }
++
++    /// hyperMAC: [`Self::initiate_file_copy`] with one more format beside the files, which has
++    /// a name and no data: a request for it is answered with a failure.
++    pub fn initiate_marked_file_copy(
++        &mut self,
++        files: Vec<FileDescriptor>,
++        mark: Option<ClipboardFormatName>,
++    ) -> PduResult<CliprdrSvcMessages<R>> {
+         self.require_ready("initiate_file_copy")?;
+ 
+         if !self
+@@ -1645,10 +1655,11 @@ impl<R: Role> Cliprdr<R> {
+         // its shell file-copy machinery (with the native progress dialog)
+         // on paste — without it, Explorer falls back to a plain synchronous
+         // IStream read with no progress UI.
+-        let formats = vec![
++        let mut formats = vec![
+             ClipboardFormat::new(format_id).with_name(ClipboardFormatName::FILE_LIST),
+             ClipboardFormat::new(drop_effect_id).with_name(ClipboardFormatName::PREFERRED_DROP_EFFECT),
+         ];
++        formats.extend(mark.map(|mark| ClipboardFormat::new(FILE_MARK_FORMAT_ID).with_name(mark)));
+ 
+         // Track the format IDs we're using for the file list and drop effect
+         // so handle_format_data_request can recognize and answer them inline.
+@@ -1670,6 +1681,10 @@ impl<R: Role> Cliprdr<R> {
+     }
+ }
+ 
++/// hyperMAC: the id of the mark beside a file list (see `initiate_marked_file_copy`), next to the
++/// two ids that method gives the others.
++const FILE_MARK_FORMAT_ID: ClipboardFormatId = ClipboardFormatId(0xC0FC);
++
+ impl<R: Role> SvcProcessor for Cliprdr<R> {
+     fn channel_name(&self) -> ChannelName {
+         Self::CHANNEL_NAME
+@@ -1757,6 +1772,11 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
+                     let pdu = ClipboardPdu::FormatDataResponse(response);
+                     return Ok(vec![into_cliprdr_message(pdu)]);
+                 }
++                // hyperMAC: the mark beside a file list, which has no data.
++                if request.format == FILE_MARK_FORMAT_ID && self.local_file_list_format_id.is_some() {
++                    let pdu = ClipboardPdu::FormatDataResponse(OwnedFormatDataResponse::new_error());
++                    return Ok(vec![into_cliprdr_message(pdu)]);
++                }
+                 // Check if this is a request for our stored file list by comparing format IDs
+                 if Some(request.format) == self.local_file_list_format_id {
+                     if let Some(ref file_list) = self.local_file_list {
+--- a/crates/ironrdp-server/src/server.rs
++++ b/crates/ironrdp-server/src/server.rs
+@@ -3334,6 +3334,9 @@ impl RdpServer {
+                     let msgs = match c {
+                         ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
+                         ClipboardMessage::SendInitiateFileCopy(files) => cliprdr.initiate_file_copy(files),
++                        ClipboardMessage::SendInitiateMarkedFileCopy(files, mark) => {
++                            cliprdr.initiate_marked_file_copy(files, Some(mark))
++                        }
+                         ClipboardMessage::SendFormatData(data) => cliprdr.submit_format_data(data),
+                         ClipboardMessage::SendInitiatePaste(format) => cliprdr.initiate_paste(format),
+                         ClipboardMessage::SendFileContentsRequest(request) => cliprdr.request_file_contents(request),

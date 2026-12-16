@@ -59,6 +59,8 @@ const MOST_LOCKED: usize = 64;
 /// The pasteboard's changeCount with a client's files promised on it (`promise_files`): to
 /// read them there is to fetch them, so nobody here looks at such a pasteboard's files.
 static FILES_COUNT: AtomicIsize = AtomicIsize::new(-1);
+/// The connection whose files those are.
+static FILES_FROM: Mutex<Weak<Inner>> = Mutex::new(Weak::new());
 
 /// The picture a client copied, promised on the pasteboard and not fetched until it is read:
 /// whose it is, the format to ask for, and its data once it was fetched (the two types are
@@ -486,7 +488,9 @@ impl Clip {
             debug!(n = offer.descriptors.len(), "CLIPRDR: offering the Mac's copied files");
             *self.0.sent.lock().unwrap() =
                 offer.descriptors.iter().filter_map(|d| offer.paths.get(&crate::clipfiles::key(d)).cloned()).collect();
-            self.send(ClipboardMessage::SendInitiateFileCopy(offer.descriptors));
+            // (the Mac's own: a client's are not offered, above)
+            let mark = ClipboardFormatName::new(crate::origin::mark(now));
+            self.send(ClipboardMessage::SendInitiateMarkedFileCopy(offer.descriptors, mark));
             return;
         }
         let mut formats = Vec::new();
@@ -521,9 +525,13 @@ impl Clip {
         if !MARK.lock().unwrap().as_ref().is_some_and(|(count, here)| *count == now && here == mark) {
             return false;
         }
+        // promised and not fetched: good for as long as the client that has it is there
+        let other = |from: &Weak<Inner>| from.upgrade().is_some_and(|inner| !Arc::ptr_eq(&inner, &self.0));
+        if now == FILES_COUNT.load(Ordering::Relaxed) {
+            return other(&FILES_FROM.lock().unwrap());
+        }
         match PENDING.lock().unwrap().as_ref().filter(|p| p.count == now) {
-            // a picture that is only promised: good for as long as the client that has it is there
-            Some(p) => p.fetched.is_some() || p.inner.upgrade().is_some_and(|inner| !Arc::ptr_eq(&inner, &self.0)),
+            Some(p) => p.fetched.is_some() || other(&p.inner),
             None => true,
         }
     }
@@ -547,6 +555,8 @@ impl Clip {
 
     /// The client's files go onto the Mac's pasteboard as a promise (`promise_files`).
     fn put_files(&self, remote: &Arc<crate::clipfiles::Remote>) {
+        // (before the promise is there: FILES_COUNT is set with it)
+        *FILES_FROM.lock().unwrap() = Arc::downgrade(&self.0);
         let Some(count) = promise_files(remote, self) else {
             warn!("CLIPRDR: could not promise the client's files");
             return;
