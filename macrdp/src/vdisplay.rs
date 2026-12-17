@@ -347,6 +347,31 @@ pub fn off_the_panel(size: (u32, u32)) -> Option<(Option<Hold>, Screen)> {
     None
 }
 
+/// Is `id` the virtual display made here?
+pub fn ours(id: u32) -> bool {
+    kind(id) == OURS
+}
+
+/// The lid was opened under sessions on the virtual display `id` (capture.rs): it goes, for all
+/// of them, and the panel is the main display again. With both there the desktop had two
+/// displays, the main one the panel: the session showed the other, and its pointer, which goes
+/// by the main display's points, was beside what it showed (user 2026-12-17). None: the panel
+/// (or a monitor) did not come.
+pub fn back_to_the_panel(id: u32) -> Option<Screen> {
+    {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if held.display.as_ref().is_some_and(|(v, _)| v.id() == id) {
+            held.display = None;
+            info!(id, "the lid was opened: the virtual display is released");
+        }
+    }
+    let real = |s: Screen| s.id != id && !ours(s.id) && kind(s.id) != NO_MONITOR;
+    let screen = settled(real).or_else(|| settled(real))?;
+    wake();
+    // (its size once it is awake)
+    screen_now(screen.id)
+}
+
 /// MACRDP_FIT_WAKE=0: the size changes on a sleeping display as it did before (to see the
 /// capture's own way out of it, capture.rs).
 fn fit_wakes() -> bool {

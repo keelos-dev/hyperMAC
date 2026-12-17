@@ -579,6 +579,8 @@ fn run(
 ) -> anyhow::Result<()> {
     // (asked now: a display that is gone is nobody's panel)
     let panel = crate::vdisplay::builtin(screen.id);
+    // (the virtual display on a MacBook: only there while the lid is shut)
+    let stand_in = crate::vdisplay::ours(screen.id) && crate::lid::has_lid();
     let steps = Steps::new();
     let _end = StepsEnd(steps.clone());
     let (source, output) = open(screen, &tx, &video, &sound, &steps)?;
@@ -600,6 +602,7 @@ fn run(
     let mut lid_was_shut = crate::lid::shut();
     let began_shut = lid_was_shut;
     let mut lid_move = false;
+    let mut lid_back = false;
     while !output.ivars().dead.load(std::sync::atomic::Ordering::Relaxed) {
         if tx.is_closed() {
             break;
@@ -637,6 +640,11 @@ fn run(
                 lid_move = true;
                 break;
             }
+        }
+        // And opened again under a session on the virtual display: back to the panel.
+        if stand_in && crate::lid::open_now() && !crate::lid::shut() {
+            lid_back = true;
+            break;
         }
         // Another resolution picked on the Mac (System Settings > Displays) under the session:
         // this stream went on at the old size, the picture scaled into it, while the pointer
@@ -693,17 +701,19 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    // The system stopped the stream itself. Under a shutting lid that is the panel going away;
+    // The system stopped the stream itself. Under a shutting lid that is the panel going away,
+    // under an opened one the virtual display, which another session's capture released;
     // else it is the user's Stop Sharing, which ends every connection (`stream_did_stop`).
-    if !lid_move && !tx.is_closed() && output.ivars().dead.load(std::sync::atomic::Ordering::SeqCst) {
+    if !lid_move && !lid_back && !tx.is_closed() && output.ivars().dead.load(std::sync::atomic::Ordering::SeqCst) {
         let until = std::time::Instant::now() + Duration::from_millis(1500);
-        while panel && !began_shut && !lid_move && std::time::Instant::now() < until {
-            lid_move = crate::lid::shut_now();
-            if !lid_move {
+        while ((panel && !began_shut) || stand_in) && !lid_move && !lid_back && std::time::Instant::now() < until {
+            lid_move = panel && crate::lid::shut_now();
+            lid_back = stand_in && crate::lid::open_now() && crate::vdisplay::screen_now(screen.id).is_none();
+            if !lid_move && !lid_back {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        if !lid_move && output.ivars().stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        if !lid_move && !lid_back && output.ivars().stopped.load(std::sync::atomic::Ordering::SeqCst) {
             warn!("the system stopped the capture (Stop Sharing?): disconnecting");
             crate::shutdown::disconnect_all();
         }
@@ -727,10 +737,15 @@ fn run(
     info!(id = screen.id, "capture stopped");
     // As with another resolution above: the resize makes the server ask for updates() anew, and
     // display.rs then has the display left in `moved`. The connection stays.
-    if lid_move && !tx.is_closed() {
-        match crate::vdisplay::off_the_panel((screen.width, screen.height)) {
+    if (lid_move || lid_back) && !tx.is_closed() {
+        let to = if lid_back {
+            crate::vdisplay::back_to_the_panel(screen.id).map(|s| (None, s))
+        } else {
+            crate::vdisplay::off_the_panel((screen.width, screen.height))
+        };
+        match to {
             Some((hold, to)) => {
-                info!(from = screen.id, to = to.id, w = to.width, h = to.height, "the lid was shut: the session goes on with another display");
+                info!(from = screen.id, to = to.id, w = to.width, h = to.height, opened = lid_back, "the lid was shut or opened: the session goes on with another display");
                 *moved.lock().unwrap_or_else(|e| e.into_inner()) = Some((hold, to));
                 let size = ironrdp_server::DesktopSize {
                     width: to.width.min(u32::from(u16::MAX)) as u16,
@@ -738,7 +753,7 @@ fn run(
                 };
                 let _ = tx.blocking_send(DisplayUpdate::Resize(size));
             }
-            None => warn!("the lid was shut and no other display came: this session ends (the client connects again)"),
+            None => warn!(opened = lid_back, "the lid was shut or opened and no other display came: this session ends (the client connects again)"),
         }
     }
     Ok(())

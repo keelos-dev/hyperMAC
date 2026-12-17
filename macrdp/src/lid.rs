@@ -122,6 +122,11 @@ pub fn shut_now() -> bool {
     yes
 }
 
+/// This Mac has a lid, and it is open at this moment.
+pub fn open_now() -> bool {
+    lid() == Some(false)
+}
+
 /// The kernel's switch: `awake` = a shut lid does not put the Mac to sleep.
 fn set(awake: bool) -> Result<(), i32> {
     // (one connection, kept: nothing says that the switch outlives the one it was set through)
