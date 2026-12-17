@@ -35,6 +35,10 @@ a login puts a virtual display in place of the Mac's own, of the size asked for:
 
 The session is negotiated at that size from the start: no resize follows the login.
 
+The same happens with "fit" off on a MacBook whose lid is shut, when "Stay awake with the lid shut"
+is on (`macrdp/src/lid.rs`) and no monitor is connected: its own display shows nothing then. A session
+that is on that display as the lid is shut ends, and the client connects again.
+
 The display is 1x, not HiDPI: 3840×2160 is a 4K desktop with small text, not a sharp 1920×1080.
 
 ## When the answer is another size

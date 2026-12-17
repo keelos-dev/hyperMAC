@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn CGDisplayVendorNumber(display: u32) -> u32;
     fn CGDisplayModelNumber(display: u32) -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
 }
 
 /// The smallest and the largest display a fit makes (points; the virtual display is not HiDPI).
@@ -69,13 +70,26 @@ fn shape(want: (u32, u32)) -> (u32, u32) {
     (want.0.clamp(LEAST.0, MOST.0) & !1, want.1.clamp(LEAST.1, MOST.1) & !1)
 }
 
+/// The panel of a MacBook.
+pub fn builtin(id: u32) -> bool {
+    unsafe { CGDisplayIsBuiltin(id) != 0 }
+}
+
+/// Does a login get a virtual display where there is no monitor? With "fit" on; and with the
+/// lid shut on a MacBook that stays awake then (lid.rs), which has no picture otherwise.
+pub fn wanted(state: &std::path::Path) -> bool {
+    crate::settings::fit(state) || crate::lid::shut()
+}
+
+/// The displays online, without a MacBook's own under a shut lid (lid.rs).
 fn online() -> Vec<u32> {
     let mut ids = [0u32; 16];
     let mut n = 0u32;
     if unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
         return Vec::new();
     }
-    ids[..(n as usize).min(ids.len())].to_vec()
+    let shut = crate::lid::shut();
+    ids[..(n as usize).min(ids.len())].iter().copied().filter(|id| !(shut && builtin(*id))).collect()
 }
 
 fn kind(id: u32) -> (u32, u32) {

@@ -62,6 +62,12 @@ pub fn fit(state: &Path) -> bool {
     }
 }
 
+/// "lid_awake" (missing = off): a MacBook stays awake with the lid shut (lid.rs). Read all the
+/// time: it applies at once.
+pub fn lid_awake(state: &Path) -> bool {
+    get(state, "lid_awake", false)
+}
+
 /// A switch whose default is `default` (e.g. "paused", off unless set).
 pub fn get(state: &Path, key: &str, default: bool) -> bool {
     read(state).get(key).and_then(|v| v.as_bool()).unwrap_or(default)

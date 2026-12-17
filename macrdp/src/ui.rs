@@ -1307,6 +1307,23 @@ fn page_main(root: &NSStackView) {
                 )),
                 Some(&switch(crate::settings::fit(&st), set("fit"))),
             ),
+    ]);
+    // (a MacBook only)
+    if crate::lid::has_lid() {
+        rows.push(
+            row(
+                Some(("laptopcomputer", NSColor::systemBrownColor())),
+                t("盒盖不休眠", "Stay awake with the lid shut", "ふたを閉じてもスリープしない"),
+                Some(t(
+                    "盖上盖子照样能连，立即生效；会一直耗电，别这样放进包里",
+                    "You can still connect with the lid shut. It keeps using the battery: not for a bag",
+                    "ふたを閉じても接続できます（すぐに反映）。電力を使い続けるため、かばんに入れないでください",
+                )),
+                Some(&switch(crate::settings::lid_awake(&st), set("lid_awake"))),
+            ),
+        );
+    }
+    rows.extend([
             row(
                 Some(("speaker.wave.2.fill", NSColor::systemPinkColor())),
                 t("声音", "Sound", "サウンド"),

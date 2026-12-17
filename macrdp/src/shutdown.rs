@@ -138,6 +138,7 @@ pub fn install() -> Signals {
         let up = ACTIVE.load(Ordering::Relaxed);
         info!(signal = sig, connections = up, "ending: telling the connected clients");
         let _ = tx.send(true);
+        crate::lid::leaving();
         let deadline = Instant::now() + GRACE;
         while ACTIVE.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

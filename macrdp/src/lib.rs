@@ -33,6 +33,7 @@ pub mod indexed;
 pub mod input;
 pub mod shutdown;
 pub mod l2;
+pub mod lid;
 pub mod menubar;
 pub mod settings;
 pub mod sound;
@@ -484,6 +485,10 @@ fn uninstall() -> anyhow::Result<()> {
         }
         eprintln!("removed {}", plist.display());
         let _ = std::process::Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{label}")]).status();
+        if label == AGENT_LABEL {
+            // (here, not after the loop: the menu bar process may end in it)
+            lid::uninstalled(&state_dir());
+        }
     }
     Ok(())
 }
@@ -686,10 +691,14 @@ async fn serve() -> anyhow::Result<()> {
     }
     // how many connections are up, for the menu bar (shutdown.rs)
     shutdown::status_file(a.state.join("status.json"));
+    // a MacBook that stays awake with the lid shut (lid.rs); for the virtual machines too
+    lid::start(&a.state);
     // Remote access switched off (settings.rs): no port is opened. The process stays, so
     // launchd does not start it over and over; the window restarts it when the switch changes.
     if !settings::remote(&a.state) {
         info!("remote access is off: no port opened");
+        // (the lid's setting is put back when this process ends)
+        let _signals = shutdown::install();
         return std::future::pending().await;
     }
     let (cert, key) = ensure_cert(&a.state)?;
@@ -837,10 +846,10 @@ async fn serve() -> anyhow::Result<()> {
                 // The main display as it is now: its id at the service's start is another
                 // display's once a virtual display came or went (vdisplay.rs). With "fit"
                 // switched off, one left from when it was on goes first.
+                let fit = vdisplay::wanted(&state);
                 let screen = if screen.id == 0 {
                     screen
                 } else {
-                    let fit = settings::fit(&state);
                     tokio::task::spawn_blocking(move || {
                         if !fit {
                             vdisplay::unfit();
@@ -864,7 +873,7 @@ async fn serve() -> anyhow::Result<()> {
                         tap::MuteSwitch(state.to_path_buf()),
                     )
                     // the display takes the client's shape (vdisplay.rs); off unless switched on
-                    .fit(settings::fit(&state)),
+                    .fit(fit),
                     refresh: refresh.clone(),
                     video: video.as_ref().map(|(v, _)| v.clone()),
                     sound,
@@ -885,7 +894,7 @@ async fn serve() -> anyhow::Result<()> {
                     // display then says what it really is (ext.rs BoxedDisplay). Off, the
                     // server's size is enforced as it always was.
                     .with_honor_client_desktop_size(
-                        settings::fit(&state).then_some(ironrdp_server::DesktopSize { width: 8192, height: 8192 }),
+                        fit.then_some(ironrdp_server::DesktopSize { width: 8192, height: 8192 }),
                     )
                     .with_credential_validator(Some(Arc::new(login)))
                     .with_bitmap_codecs(codecs())

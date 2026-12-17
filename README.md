@@ -191,6 +191,10 @@ kRDPclient before judging hyperMAC.
   login) nobody can connect. Turn on automatic login in System Settings → Users & Groups.
 - No display is needed on a Mac mini M4: macOS keeps a 1920×1080 screen of its own. Other models
   were not tried; where there is no picture, use a dummy plug (HDMI headless adapter).
+- A MacBook sleeps when its lid is shut, and nobody can connect then. The switch "Stay awake with the
+  lid shut" in the settings (shown on a MacBook only, off by default) keeps it awake and reachable;
+  a client that connects then gets a virtual display. It keeps using the battery, so do not
+  leave it on in a bag.
 - Clipboard: text, pictures and files (files tried with kRDPclient; they travel when pasted).
 - The login is your Mac account, so anyone who knows your Mac password can connect: use a good
   one, and keep port 3389/443 inside your network. hyperMAC does not store the password; for mstsc

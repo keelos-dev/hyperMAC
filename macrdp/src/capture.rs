@@ -589,6 +589,7 @@ fn run(
     let mut tick = 0u32;
     let mut changed: Option<(u32, u32)> = None;
     let mut no_picture: Option<u32> = None;
+    let mut lid_was_shut = crate::lid::shut();
     while !output.ivars().dead.load(std::sync::atomic::Ordering::Relaxed) {
         if tx.is_closed() {
             break;
@@ -613,6 +614,17 @@ fn run(
                 no_picture = None;
             } else if tick == at + 25 {
                 warn!(id = screen.id, "still no picture from the display: this session ends (the client connects again)");
+                break;
+            }
+        }
+        // The lid shut under a session on the MacBook's own display, on a Mac that stays awake
+        // (lid.rs): that display shows nothing now. The client connects again, and gets the
+        // virtual display or the monitor. (Only as it is shut: a session that began with the
+        // lid shut has what there was to have.)
+        if crate::lid::shut() != lid_was_shut {
+            lid_was_shut = !lid_was_shut;
+            if lid_was_shut && crate::vdisplay::builtin(screen.id) {
+                info!(id = screen.id, "the lid was shut: this session ends (the client connects again)");
                 break;
             }
         }
