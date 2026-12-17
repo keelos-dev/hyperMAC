@@ -330,6 +330,23 @@ pub fn fit(want: (u32, u32)) -> Option<(Hold, Screen)> {
     Some((Hold(()), screen))
 }
 
+/// The lid was shut under a session on the MacBook's own display, of `size` (capture.rs): where
+/// the session goes on. A virtual display of that size, or the monitor that is connected. None:
+/// neither came.
+pub fn off_the_panel(size: (u32, u32)) -> Option<(Option<Hold>, Screen)> {
+    // (more than once: the window server is taking the panel out at this moment)
+    for _ in 0..3 {
+        if let Some((hold, screen)) = fit(size) {
+            return Some((Some(hold), screen));
+        }
+        if let Some(screen) = main_screen().filter(|s| !builtin(s.id) && kind(s.id) != NO_MONITOR) {
+            return Some((None, screen));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    None
+}
+
 /// MACRDP_FIT_WAKE=0: the size changes on a sleeping display as it did before (to see the
 /// capture's own way out of it, capture.rs).
 fn fit_wakes() -> bool {

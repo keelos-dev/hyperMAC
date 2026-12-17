@@ -37,7 +37,8 @@ The session is negotiated at that size from the start: no resize follows the log
 
 The same happens with "fit" off on a MacBook whose lid is shut, when "Stay awake with the lid shut"
 is on (`macrdp/src/lid.rs`) and no monitor is connected: its own display shows nothing then. A session
-that is on that display as the lid is shut ends, and the client connects again.
+that is on that display as the lid is shut goes on with the virtual display (or the monitor), told by
+a resize; the size stays what it was, where the limits allow. The connection stays up.
 
 The display is 1x, not HiDPI: 3840×2160 is a 4K desktop with small text, not a sharp 1920×1080.
 

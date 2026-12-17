@@ -112,6 +112,16 @@ pub fn shut() -> bool {
     SHUT.load(Ordering::Relaxed)
 }
 
+/// The same, looked at now: the system takes the built-in display away as the lid shuts, up to
+/// a second before the watch sees it (capture.rs).
+pub fn shut_now() -> bool {
+    let yes = STATE.get().is_some_and(|s| crate::settings::lid_awake(s)) && lid() == Some(true);
+    if yes {
+        SHUT.store(true, Ordering::Relaxed);
+    }
+    yes
+}
+
 /// The kernel's switch: `awake` = a shut lid does not put the Mac to sleep.
 fn set(awake: bool) -> Result<(), i32> {
     // (one connection, kept: nothing says that the switch outlives the one it was set through)

@@ -20,16 +20,29 @@ pub struct Display {
     fit: bool,
     /// this session's claim on the virtual display: its size stays while the session lasts
     hold: Option<crate::vdisplay::Hold>,
+    /// the capture moved the session to another display (the lid was shut, capture.rs)
+    moved: capture::Moved,
 }
 
 impl Display {
+    /// The session's display as it is now.
+    fn look(&mut self) {
+        if let Some((hold, screen)) = self.moved.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.hold = hold;
+            self.screen = screen;
+        }
+        if let Some(now) = crate::vdisplay::screen_now(self.screen.id) {
+            self.screen = now;
+        }
+    }
+
     pub fn new(
         screen: Screen,
         video: Option<crate::video::Video>,
         sound: Option<crate::sound::Sound>,
         mute: crate::tap::MuteSwitch,
     ) -> Self {
-        Self { screen, video, sound, mute, fit: false, hold: None }
+        Self { screen, video, sound, mute, fit: false, hold: None, moved: Default::default() }
     }
 
     pub fn fit(mut self, on: bool) -> Self {
@@ -42,9 +55,7 @@ impl Display {
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
         // (asked again after a resize: the display's size by now, capture.rs)
-        if let Some(now) = crate::vdisplay::screen_now(self.screen.id) {
-            self.screen = now;
-        }
+        self.look();
         DesktopSize {
             width: self.screen.width.min(u32::from(u16::MAX)) as u16,
             height: self.screen.height.min(u32::from(u16::MAX)) as u16,
@@ -75,10 +86,8 @@ impl RdpServerDisplay for Display {
         // A capture that fails to start (permission revoked, display gone) ends the
         // session instead of erroring the server: the channel closes, next_update
         // returns None.
-        if let Some(now) = crate::vdisplay::screen_now(self.screen.id) {
-            self.screen = now;
-        }
-        let rx = match capture::start(self.screen, self.video.clone(), self.sound.clone(), self.mute.clone()) {
+        self.look();
+        let rx = match capture::start(self.screen, self.video.clone(), self.sound.clone(), self.mute.clone(), self.moved.clone()) {
             Ok(rx) => rx,
             Err(e) => {
                 warn!("capture: {e:#}");

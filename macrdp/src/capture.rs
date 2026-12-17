@@ -203,6 +203,10 @@ fn sample_self(step: &str) {
     }
 }
 
+/// Where the capture leaves the display the session goes on with, when that is another one than
+/// it began with (the lid was shut); display.rs takes it from here.
+pub type Moved = Arc<Mutex<Option<(Option<crate::vdisplay::Hold>, Screen)>>>;
+
 /// Start capturing `screen`. Frames arrive on the returned channel from ScreenCaptureKit's
 /// own queue; dropping the receiver (and with it `Stop`, held by the same owner) ends the
 /// capture. The capture runs on its own thread so no ObjC object crosses into the
@@ -212,10 +216,11 @@ pub fn start(
     video: Option<crate::video::Video>,
     sound: Option<crate::sound::Sound>,
     mute: crate::tap::MuteSwitch,
+    moved: Moved,
 ) -> anyhow::Result<tokio::sync::mpsc::Receiver<DisplayUpdate>> {
     let (tx, rx) = tokio::sync::mpsc::channel(DEPTH);
     std::thread::Builder::new().name("capture".into()).spawn(move || {
-        if let Err(e) = run(screen, tx, video, sound, mute) {
+        if let Err(e) = run(screen, tx, video, sound, mute, moved) {
             warn!("capture: {e:#}");
         }
     })?;
@@ -570,7 +575,10 @@ fn run(
     video: Option<crate::video::Video>,
     sound: Option<crate::sound::Sound>,
     mute: crate::tap::MuteSwitch,
+    moved: Moved,
 ) -> anyhow::Result<()> {
+    // (asked now: a display that is gone is nobody's panel)
+    let panel = crate::vdisplay::builtin(screen.id);
     let steps = Steps::new();
     let _end = StepsEnd(steps.clone());
     let (source, output) = open(screen, &tx, &video, &sound, &steps)?;
@@ -590,6 +598,8 @@ fn run(
     let mut changed: Option<(u32, u32)> = None;
     let mut no_picture: Option<u32> = None;
     let mut lid_was_shut = crate::lid::shut();
+    let began_shut = lid_was_shut;
+    let mut lid_move = false;
     while !output.ivars().dead.load(std::sync::atomic::Ordering::Relaxed) {
         if tx.is_closed() {
             break;
@@ -618,13 +628,13 @@ fn run(
             }
         }
         // The lid shut under a session on the MacBook's own display, on a Mac that stays awake
-        // (lid.rs): that display shows nothing now. The client connects again, and gets the
-        // virtual display or the monitor. (Only as it is shut: a session that began with the
+        // (lid.rs): that display shows nothing now. The session moves to the virtual display or
+        // the monitor, below. (Only as it is shut: a session that began with the
         // lid shut has what there was to have.)
         if crate::lid::shut() != lid_was_shut {
             lid_was_shut = !lid_was_shut;
-            if lid_was_shut && crate::vdisplay::builtin(screen.id) {
-                info!(id = screen.id, "the lid was shut: this session ends (the client connects again)");
+            if lid_was_shut && panel {
+                lid_move = true;
                 break;
             }
         }
@@ -683,6 +693,21 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+    // The system stopped the stream itself. Under a shutting lid that is the panel going away;
+    // else it is the user's Stop Sharing, which ends every connection (`stream_did_stop`).
+    if !lid_move && !tx.is_closed() && output.ivars().dead.load(std::sync::atomic::Ordering::SeqCst) {
+        let until = std::time::Instant::now() + Duration::from_millis(1500);
+        while panel && !began_shut && !lid_move && std::time::Instant::now() < until {
+            lid_move = crate::lid::shut_now();
+            if !lid_move {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if !lid_move && output.ivars().stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            warn!("the system stopped the capture (Stop Sharing?): disconnecting");
+            crate::shutdown::disconnect_all();
+        }
+    }
     if let Some(s) = &sound {
         s.set_tapped(false);
     }
@@ -700,12 +725,30 @@ fn run(
     }
     steps.report();
     info!(id = screen.id, "capture stopped");
+    // As with another resolution above: the resize makes the server ask for updates() anew, and
+    // display.rs then has the display left in `moved`. The connection stays.
+    if lid_move && !tx.is_closed() {
+        match crate::vdisplay::off_the_panel((screen.width, screen.height)) {
+            Some((hold, to)) => {
+                info!(from = screen.id, to = to.id, w = to.width, h = to.height, "the lid was shut: the session goes on with another display");
+                *moved.lock().unwrap_or_else(|e| e.into_inner()) = Some((hold, to));
+                let size = ironrdp_server::DesktopSize {
+                    width: to.width.min(u32::from(u16::MAX)) as u16,
+                    height: to.height.min(u32::from(u16::MAX)) as u16,
+                };
+                let _ = tx.blocking_send(DisplayUpdate::Resize(size));
+            }
+            None => warn!("the lid was shut and no other display came: this session ends (the client connects again)"),
+        }
+    }
     Ok(())
 }
 
 struct Ivars {
     tx: tokio::sync::mpsc::Sender<DisplayUpdate>,
     dead: std::sync::atomic::AtomicBool,
+    /// the system ended the stream, not this program (`run` finds out why)
+    stopped: std::sync::atomic::AtomicBool,
     /// a picture came (the run loop's watch for a display that gives none)
     pictures: std::sync::atomic::AtomicBool,
     /// keelOS::Video of this connection: frames go to VideoToolbox instead of as bitmaps
@@ -732,14 +775,16 @@ define_class!(
 
     // macOS ends the stream itself when the user picks "Stop Sharing" in its purple screen
     // recording indicator (user 2026-11-10: it doubles as Disconnect while the menu bar icon
-    // is hidden, menubar.rs). The picture would freeze with the connection still up: end
-    // every connection instead (the indicator stops all of hyperMAC's streams anyway).
+    // is hidden, menubar.rs). The picture would freeze with the connection still up: `run` ends
+    // every connection instead (the indicator stops all of hyperMAC's streams anyway). The
+    // system also ends it when the display goes away, as a MacBook's does when the lid shuts.
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
-            warn!(error = %error.localizedDescription(), "the system stopped the capture (Stop Sharing?): disconnecting");
-            self.ivars().dead.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::shutdown::disconnect_all();
+            warn!(error = %error.localizedDescription(), "the system stopped the capture");
+            // (stopped first: `run` looks at it once dead is set)
+            self.ivars().stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.ivars().dead.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -772,6 +817,7 @@ impl Output {
         let this = Self::alloc().set_ivars(Ivars {
             tx,
             dead: std::sync::atomic::AtomicBool::new(false),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             pictures: std::sync::atomic::AtomicBool::new(false),
             video,
             encoder: Mutex::new(None),
