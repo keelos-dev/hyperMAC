@@ -18,7 +18,7 @@ use objc2::{MainThreadMarker, Message, MainThreadOnly, define_class, msg_send, s
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton,
     NSColor, NSControl, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
-    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSMenu, NSMenuItem,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior, NSCellImagePosition, NSViewController,
     NSPasteboard, NSPasteboardTypeString, NSSecureTextField, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSStackViewDistribution, NSSwitch,
     NSTextField, NSTitlePosition, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate,
     NSWindowStyleMask,
@@ -535,7 +535,54 @@ pub fn spacer() -> Retained<NSView> {
 /// One row: icon tile, title (+ subtitle), the control at the right.
 pub fn row(icon: Option<(&str, Retained<NSColor>)>, title: &str, subtitle: Option<&str>, accessory: Option<&NSView>) -> Retained<NSView> {
     let title_l = label(title, 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
-    let texts = vstack(&[&title_l], 2.0);
+    row_of(icon, &title_l, subtitle, accessory)
+}
+
+/// A row whose explanation is behind a question mark beside the title, not under it.
+fn row_help(icon: Option<(&str, Retained<NSColor>)>, title: &str, help: &str, accessory: Option<&NSView>) -> Retained<NSView> {
+    let title_l = label(title, 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
+    row_of(icon, &hstack(&[&title_l, &question(help)], 5.0), None, accessory)
+}
+
+/// A small question mark; a click shows `text` in a bubble, a click elsewhere closes it.
+fn question(text: &str) -> Retained<NSButton> {
+    let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(t("说明", "Help", "説明")), None, None, mtm()) };
+    b.setBordered(false);
+    if let Some(img) = symbol("questionmark.circle", 12.0) {
+        b.setImage(Some(&img));
+        b.setImagePosition(NSCellImagePosition::ImageOnly);
+    }
+    b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+    let (me, text) = (b.clone(), text.to_string());
+    bind(&b, move || {
+        // (a width of its own: the bubble takes the smallest one that fits, which for wrapping
+        // text is none; a short text keeps to one line)
+        let line = label(&text, 12.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
+        let width = (line.fittingSize().width + 4.0).min(300.0);
+        let l = wrapping(&text, 12.0, &NSColor::labelColor(), width);
+        l.setTranslatesAutoresizingMaskIntoConstraints(false);
+        l.widthAnchor().constraintEqualToConstant(width).setActive(true);
+        // (constraints, not a stack's insets: the bubble squeezed those out)
+        let v = NSView::new(mtm());
+        v.addSubview(&l);
+        l.topAnchor().constraintEqualToAnchor_constant(&v.topAnchor(), 12.0).setActive(true);
+        v.bottomAnchor().constraintEqualToAnchor_constant(&l.bottomAnchor(), 12.0).setActive(true);
+        l.leadingAnchor().constraintEqualToAnchor_constant(&v.leadingAnchor(), 14.0).setActive(true);
+        v.trailingAnchor().constraintEqualToAnchor_constant(&l.trailingAnchor(), 14.0).setActive(true);
+        let c = NSViewController::new(mtm());
+        c.setView(&v);
+        let pop = NSPopover::new(mtm());
+        pop.setBehavior(NSPopoverBehavior::Transient);
+        pop.setContentViewController(Some(&c));
+        pop.setContentSize(v.fittingSize());
+        // (AppKit keeps it for as long as it is shown)
+        pop.showRelativeToRect_ofView_preferredEdge(me.bounds(), &me, objc2_foundation::NSRectEdge::MaxY);
+    });
+    b
+}
+
+fn row_of(icon: Option<(&str, Retained<NSColor>)>, heading: &NSView, subtitle: Option<&str>, accessory: Option<&NSView>) -> Retained<NSView> {
+    let texts = vstack(&[heading], 2.0);
     if let Some(s) = subtitle {
         let sub = wrapping(s, 11.0, &NSColor::secondaryLabelColor(), 300.0);
         sub.setMaximumNumberOfLines(2);
@@ -1249,10 +1296,10 @@ fn page_main(root: &NSStackView) {
     // (the extension's desktops: hyperMAC's virtual machines)
     let others = crate::ext::get().is_some_and(|e| e.tab().is_some());
     let mut rows = vec![
-            row(
+            row_help(
                 Some(("antenna.radiowaves.left.and.right", NSColor::systemBlueColor())),
                 t("允许远程连接", "Remote access", "リモート接続を許可"),
-                Some(if others { t("关掉后不开放任何端口，虚拟机只能在这台 Mac 上用", "Off: no port is open; the virtual machines are used on this Mac only", "オフにするとポートを一切開かず、仮想マシンはこのMac上でのみ使えます") } else { t("关掉后不开放任何端口", "Off: no port is open", "オフにするとポートを一切開きません") }),
+                if others { t("关掉后不开放任何端口，虚拟机只能在这台 Mac 上用", "Off: no port is open; the virtual machines are used on this Mac only", "オフにするとポートを一切開かず、仮想マシンはこのMac上でのみ使えます") } else { t("关掉后不开放任何端口", "Off: no port is open", "オフにするとポートを一切開きません") },
                 Some(&switch(crate::settings::remote(&st), |v| {
                     match crate::settings::set(&state(), "remote", v) {
                         // the service reads it when it starts

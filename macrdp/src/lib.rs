@@ -113,9 +113,76 @@ fn args(it: impl Iterator<Item = String>) -> anyhow::Result<Args> {
     Ok(a)
 }
 
+/// The name this Mac goes by in kRDPclient (the alias in /v1/vms, the hostname of an OFFER):
+/// the computer name of System Settings > General > About ("Wanpeng's Mac mini"), as written;
+/// without one, the short host name in lower case, as `hostname -s` says it. Read at each
+/// use, so a renamed Mac shows its new name at the client's next poll.
+pub fn host_alias() -> String {
+    if let Some(name) = computer_name() {
+        return name;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: a buffer and its length; the name is ended by a zero.
+    let name = if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0 {
+        std::ffi::CStr::from_bytes_until_nul(&buf).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    match name.split('.').next().unwrap_or_default().trim() {
+        "" => "mac".into(),
+        short => short.to_lowercase(),
+    }
+}
+
+/// `scutil --get ComputerName` without the process: None when it is unset or empty.
+fn computer_name() -> Option<String> {
+    use std::ffi::{c_char, c_void};
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyComputerName(store: *const c_void, encoding: *mut u32) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringGetCString(s: *const c_void, buf: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFRelease(v: *const c_void);
+    }
+    // SAFETY: both arguments may be null (a temporary session, the encoding not wanted); the
+    // string returned is ours to release, and is copied into a buffer of the size we say.
+    unsafe {
+        let s = SCDynamicStoreCopyComputerName(std::ptr::null(), std::ptr::null_mut());
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 1024];
+        let ok = CFStringGetCString(s, buf.as_mut_ptr().cast(), buf.len() as isize, UTF8) != 0;
+        CFRelease(s);
+        if !ok {
+            return None;
+        }
+        let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?.trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+#[cfg(test)]
+mod host_alias_tests {
+    /// The computer name as scutil says it, when this Mac has one.
+    #[test]
+    fn alias_is_the_computer_name() {
+        let out = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().unwrap();
+        let want = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        if out.status.success() && !want.is_empty() {
+            assert_eq!(super::host_alias(), want);
+        } else {
+            assert!(!super::host_alias().is_empty());
+        }
+    }
+}
+
 /// This Mac as the one "guest" the web face lists: a uuid minted once into <state>/uuid,
-/// the short host name as the alias, the macOS version.
-fn host_identity(state: &Path) -> anyhow::Result<(String, String, String)> {
+/// and the macOS version. Its name is host_alias(), read when asked.
+fn host_identity(state: &Path) -> anyhow::Result<(String, String)> {
     let path = state.join("uuid");
     let uuid = match std::fs::read_to_string(&path) {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -140,9 +207,8 @@ fn host_identity(state: &Path) -> anyhow::Result<(String, String, String)> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let alias = out("hostname", &["-s"]).unwrap_or_else(|| "mac".into()).to_lowercase();
     let os_version = out("sw_vers", &["-productVersion"]).unwrap_or_default();
-    Ok((uuid, alias, os_version))
+    Ok((uuid, os_version))
 }
 
 /// `hypermac passwd USER`: a hyperMAC-only password (development, scripts) from stdin's first line
@@ -728,7 +794,7 @@ async fn serve() -> anyhow::Result<()> {
 
     // The keelOS-host face (web.rs): kRDPclient adds this address like a keelOS host and
     // sees one guest, this Mac. Its failure (the port taken, no tokens yet) leaves RDP alone.
-    let (uuid, alias, os_version) = host_identity(&a.state)?;
+    let (uuid, os_version) = host_identity(&a.state)?;
     // kRDPclient's Connection > Discover keelOS finds this Mac too (l2/mod.rs): an OFFER to
     // each DISCOVER, and the web face below reachable over the L2 channel. Its failure leaves
     // the rest alone. MACRDP_L2=0 turns it off.
@@ -742,7 +808,6 @@ async fn serve() -> anyhow::Result<()> {
             .unwrap_or_default();
         let id = l2::Identity {
             uuid: uuid.clone(),
-            hostname: alias.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             model,
             https_port: a.web.port(),
@@ -755,7 +820,6 @@ async fn serve() -> anyhow::Result<()> {
     {
         let st = Arc::new(web::State {
             uuid,
-            alias,
             os_version,
             rdp_port: a.listen.port(),
             tokens: a.state.join("tokens.json"),

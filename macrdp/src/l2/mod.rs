@@ -40,10 +40,9 @@ const WINDOW: u16 = 64;
 const IFACES_FOR: Duration = Duration::from_secs(5);
 const COPY_BUFFER: usize = 16 * 1024;
 
-/// What every OFFER says of this Mac.
+/// What every OFFER says of this Mac, beside its name (crate::host_alias(), read at each OFFER).
 pub struct Identity {
     pub uuid: String,
-    pub hostname: String,
     pub version: String,
     pub model: String,
     pub https_port: u16,
@@ -218,7 +217,7 @@ impl Server {
                 let payload = proto::offer_payload(
                     &nonce,
                     &self.id.uuid,
-                    &self.id.hostname,
+                    &crate::host_alias(),
                     &self.id.version,
                     &self.id.model,
                     &i.name,
@@ -494,7 +493,6 @@ mod tests {
         const WEB: u16 = 18443;
         let st = Arc::new(crate::web::State {
             uuid: "00000000-0000-4000-8000-0000000012ff".into(),
-            alias: "l2-live-test".into(),
             os_version: "0".into(),
             rdp_port: 3389,
             tokens: dir.join("tokens.json"),
@@ -508,7 +506,6 @@ mod tests {
         serve(
             Identity {
                 uuid: st.uuid.clone(),
-                hostname: st.alias.clone(),
                 version: "test".into(),
                 model: "test".into(),
                 https_port: WEB,

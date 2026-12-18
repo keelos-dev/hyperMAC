@@ -34,7 +34,6 @@ use tracing::{debug, info, warn};
 
 pub struct State {
     pub uuid: String,
-    pub alias: String,
     pub os_version: String,
     pub rdp_port: u16,
     pub tokens: std::path::PathBuf,
@@ -277,7 +276,7 @@ async fn handle(stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, 
 
     let vm = serde_json::json!({
         "uuid": st.uuid,
-        "alias": st.alias,
+        "alias": crate::host_alias(),
         "state": "running",
         "os": { "family": "macos", "name": "macOS", "version": st.os_version },
         "rdp": { "port": st.rdp_port },
@@ -401,7 +400,6 @@ mod tests {
         std::fs::write(dir.join("credentials.json"), br#"{"user":"ben","password":"s3cret"}"#).unwrap();
         State {
             uuid: "u".into(),
-            alias: "mac".into(),
             os_version: "26".into(),
             rdp_port: 3389,
             tokens: dir.join("tokens.json"),
