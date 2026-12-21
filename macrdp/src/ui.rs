@@ -270,6 +270,7 @@ pub fn show(mtm: MainThreadMarker, state: PathBuf, page: Page) {
     let app = NSApplication::sharedApplication(mtm);
     // a Dock icon while the window is open, none without one (user 2026-11-11; before that:
     // never). The menu bar icon stands for hyperMAC the rest of the time; LSUIElement too.
+    let was = app.activationPolicy();
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     gui::set_app_icon(&app);
     if let Some(window) = UI.with(|u| u.borrow().as_ref().map(|u| u.window.clone())) {
@@ -285,8 +286,7 @@ pub fn show(mtm: MainThreadMarker, state: PathBuf, page: Page) {
             window.center();
         }
         window.makeKeyAndOrderFront(None);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
+        front(&app, was);
         return;
     }
     let window = unsafe {
@@ -328,8 +328,34 @@ pub fn show(mtm: MainThreadMarker, state: PathBuf, page: Page) {
     unsafe {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(2.0, &target, sel!(tick:), None, true)
     };
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+    front(&app, was);
+}
+
+/// This program in front, with a menu bar that answers. A program that is the active one while
+/// it turns from a menu bar program (`was`) into a regular one keeps the menu bar of before:
+/// its own menus are drawn and the Apple menu too, and neither opens (user 2026-12-21: "左边的
+/// hypermac点了没响应", "苹果也点了没响应", gone after closing and opening the window). The menu
+/// bar is made anew when a program becomes the active one: the Dock in front for a moment, then
+/// this program (as the VM program does, vm/src/console.rs `regular`).
+fn front(app: &NSApplication, was: NSApplicationActivationPolicy) {
+    if was == NSApplicationActivationPolicy::Regular {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        return;
+    }
+    let dock = objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns("com.apple.dock"));
+    if let Some(d) = dock.firstObject() {
+        #[allow(deprecated)]
+        d.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        });
+    });
 }
 
 /// Re-render the window if it is open (the menu bar changed something it shows).
