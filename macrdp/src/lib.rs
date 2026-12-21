@@ -1045,6 +1045,10 @@ async fn serve() -> anyhow::Result<()> {
                 let up = shutdown::Up::new();
                 match server.run_connection(stream).await {
                     Ok(()) => info!(%peer, "disconnected"),
+                    // (a connection closed before its first message is somebody asking whether
+                    // the port answers: a hyperMAC host does that to the hyperMAC in its guest
+                    // every few seconds, 178 warnings in 70 minutes of a user's log, 2026-12-21)
+                    Err(e) if e.to_string().contains("accept_begin failed") => tracing::debug!(%peer, "connection ended: {e}"),
                     Err(e) => warn!(%peer, "connection ended: {e}"),
                 }
                 drop(up);

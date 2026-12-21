@@ -14,7 +14,11 @@ use objc2_core_media::{
     CMBlockBuffer, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     kCMSampleAttachmentKey_NotSync, kCMVideoCodecType_H264,
 };
-use objc2_core_video::CVImageBuffer;
+use objc2_core_video::{
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferPool, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_sRGB,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+};
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
     kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits,
@@ -22,7 +26,8 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_Main_AutoLevel,
-    kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+    VTPixelTransferSession, kVTPixelTransferPropertyKey_DestinationColorPrimaries, kVTPixelTransferPropertyKey_DestinationTransferFunction,
+    kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 use tracing::{debug, warn};
 
@@ -40,6 +45,90 @@ pub struct Encoder {
     refcon: *mut std::sync::mpsc::Sender<Encoded>,
     pub width: u32,
     pub height: u32,
+    /// Some: the pictures are made YUV here, not by the encoder (`own_yuv`)
+    yuv: Option<Yuv>,
+}
+
+/// Does this program turn the screen's BGRA into YUV itself, before the encoder?
+///
+/// The client reads our H.264 as BT.709 with the limited range (16..235), which is what the
+/// encoder of a real Mac writes when it is given BGRA. In a macOS virtual machine the picture
+/// arrived as if its range had been stretched once more: a sidebar of 242 was 255, a blue of
+/// 246 was 255, light greys were gone (user 2026-12-21, measured in a screenshot; the same
+/// guest in the host's console looked right). So in a virtual machine the conversion is done
+/// here, to exactly what the client expects, and the encoder gets YUV it has nothing to decide
+/// about. MACRDP_VIDEO_YUV=1 / 0: on or off wherever this runs.
+fn own_yuv() -> bool {
+    match std::env::var("MACRDP_VIDEO_YUV").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::guest::is_guest(),
+    }
+}
+
+/// BGRA to 4:2:0 YUV of the limited range, BT.709 (VideoToolbox's pixel transfer, on the GPU).
+struct Yuv {
+    session: CFRetained<VTPixelTransferSession>,
+    pool: CFRetained<CVPixelBufferPool>,
+}
+
+impl Yuv {
+    fn new(width: u32, height: u32) -> anyhow::Result<Yuv> {
+        let mut raw: *mut VTPixelTransferSession = std::ptr::null_mut();
+        let st = unsafe { VTPixelTransferSession::create(None, NonNull::from(&mut raw)) };
+        if st != 0 || raw.is_null() {
+            bail!("VTPixelTransferSessionCreate: {st}");
+        }
+        let session = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
+        // (the transfer function stays sRGB's: the tones are the screen's, only the matrix and
+        // the range are video's)
+        for (key, value) in unsafe {
+            [
+                (kVTPixelTransferPropertyKey_DestinationColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                (kVTPixelTransferPropertyKey_DestinationTransferFunction, kCVImageBufferTransferFunction_sRGB),
+                (kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+            ]
+        } {
+            let v: &CFType = value;
+            let st = unsafe { VTSessionSetProperty(&session, key, Some(v)) };
+            if st != 0 {
+                bail!("VTPixelTransferSession property {key}: {st}");
+            }
+        }
+        let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
+        let (w, h) = (CFNumber::new_i32(width as i32), CFNumber::new_i32(height as i32));
+        let surface = CFDictionary::<CFType, CFType>::from_slices(&[], &[]);
+        let keys: [&CFType; 4] = unsafe { [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey] };
+        let values: [&CFType; 4] = [&format, &w, &h, &surface];
+        let attrs = CFDictionary::from_slices(&keys, &values);
+        let attrs: &CFDictionary = unsafe { std::mem::transmute::<&CFDictionary<CFType, CFType>, &CFDictionary>(&attrs) };
+        let mut raw: *mut CVPixelBufferPool = std::ptr::null_mut();
+        let st = unsafe { CVPixelBufferPool::create(None, None, Some(attrs), NonNull::from(&mut raw)) };
+        if st != 0 || raw.is_null() {
+            bail!("CVPixelBufferPoolCreate: {st}");
+        }
+        Ok(Yuv { session, pool: unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) } })
+    }
+
+    fn convert(&self, image: &CVImageBuffer) -> anyhow::Result<CFRetained<CVPixelBuffer>> {
+        let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
+        let st = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut raw)) };
+        if st != 0 || raw.is_null() {
+            bail!("CVPixelBufferPoolCreatePixelBuffer: {st}");
+        }
+        let out = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
+        let st = unsafe { self.session.transfer_image(image, &out) };
+        if st != 0 {
+            bail!("VTPixelTransferSessionTransferImage: {st}");
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Yuv {
+    fn drop(&mut self) {
+        unsafe { self.session.invalidate() };
+    }
 }
 
 // The session and the sender are used from the encoding thread only; VideoToolbox calls the
@@ -78,7 +167,21 @@ impl Encoder {
             bail!("VTCompressionSessionCreate: {st}");
         }
         let session = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
-        let e = Encoder { session, refcon, width, height };
+        let yuv = if own_yuv() {
+            match Yuv::new(width, height) {
+                Ok(y) => {
+                    tracing::info!("VideoToolbox: pictures go to the encoder as BT.709 limited-range YUV made here");
+                    Some(y)
+                }
+                Err(e) => {
+                    warn!("VideoToolbox: no YUV conversion of our own, the encoder converts: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let e = Encoder { session, refcon, width, height, yuv };
         // Properties are tuning, not requirements: the hardware encoder refuses some of them
         // (MaxFrameDelayCount is -12900 kVTPropertyNotSupportedErr on the M4) and that must not
         // cost us the stream. Each failure is logged once, at session creation.
@@ -151,6 +254,11 @@ impl Encoder {
         // wants the untyped CFDictionary<Opaque, Opaque>
         let props: Option<&CFDictionary> =
             props.as_deref().map(|d| unsafe { std::mem::transmute::<&CFDictionary<CFType, CFType>, &CFDictionary>(d) });
+        let converted = match &self.yuv {
+            Some(y) => Some(y.convert(image)?),
+            None => None,
+        };
+        let image = converted.as_deref().unwrap_or(image);
         // the pts doubles as the per-frame refcon so the callback can report it
         let st = unsafe { self.session.encode_frame(image, pts, dur, props, pts_us as usize as *mut c_void, &mut flags) };
         if st != 0 {
@@ -231,6 +339,12 @@ unsafe fn annex_b(sb: &CMSampleBuffer) -> anyhow::Result<(Vec<u8>, bool)> {
     let mut nal_len_size = 4usize;
     if key {
         let fmt = unsafe { sb.format_description() }.context("no format description")?;
+        // what the stream says of its range (the client reads it as limited, `own_yuv`): in
+        // the log at each keyframe, which are few
+        let full = unsafe { fmt.extension(objc2_core_media::kCMFormatDescriptionExtension_FullRangeVideo) }
+            .and_then(|v| v.downcast::<CFBoolean>().ok())
+            .map(|b| b.value());
+        tracing::info!(full_range = ?full, "H.264 keyframe");
         let mut count = 0usize;
         let mut hdr = 0i32;
         let st = unsafe {
@@ -284,4 +398,58 @@ unsafe fn annex_b(sb: &CMSampleBuffer) -> anyhow::Result<(Vec<u8>, bool)> {
         return Err(anyhow!("empty access unit"));
     }
     Ok((out, key))
+}
+
+#[cfg(test)]
+mod yuv_tests {
+    use super::*;
+    use objc2_core_video::{
+        CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetDataSize,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    };
+
+    /// A BGRA picture of one grey, as the capture gives them (an IOSurface behind it).
+    fn grey(w: usize, h: usize, v: u8) -> CFRetained<CVPixelBuffer> {
+        let surface = CFDictionary::<CFType, CFType>::from_slices(&[], &[]);
+        let keys: [&CFType; 1] = unsafe { [kCVPixelBufferIOSurfacePropertiesKey] };
+        let values: [&CFType; 1] = [&surface];
+        let attrs = CFDictionary::from_slices(&keys, &values);
+        let attrs: &CFDictionary = unsafe { std::mem::transmute::<&CFDictionary<CFType, CFType>, &CFDictionary>(&attrs) };
+        let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(CVPixelBufferCreate(None, w, h, kCVPixelFormatType_32BGRA, Some(attrs), NonNull::from(&mut raw)), 0);
+            let b = CFRetained::from_raw(NonNull::new(raw).unwrap());
+            CVPixelBufferLockBaseAddress(&b, CVPixelBufferLockFlags::empty());
+            std::ptr::write_bytes(CVPixelBufferGetBaseAddress(&b) as *mut u8, v, CVPixelBufferGetDataSize(&b));
+            CVPixelBufferUnlockBaseAddress(&b, CVPixelBufferLockFlags::empty());
+            b
+        }
+    }
+
+    /// The conversion gives what the client reads: 16..235 for 0..255, grey without colour.
+    #[test]
+    fn greys_come_out_in_the_limited_range() {
+        let y = Yuv::new(640, 360).unwrap();
+        for (v, want) in [(0u8, 16i32), (128, 126), (242, 224), (255, 235)] {
+            let out = y.convert(&grey(640, 360, v)).unwrap();
+            unsafe {
+                CVPixelBufferLockBaseAddress(&out, CVPixelBufferLockFlags::ReadOnly);
+                let luma = *(CVPixelBufferGetBaseAddressOfPlane(&out, 0) as *const u8).add(100 * CVPixelBufferGetBytesPerRowOfPlane(&out, 0) + 100) as i32;
+                let chroma = *(CVPixelBufferGetBaseAddressOfPlane(&out, 1) as *const u8).add(50 * CVPixelBufferGetBytesPerRowOfPlane(&out, 1) + 100) as i32;
+                CVPixelBufferUnlockBaseAddress(&out, CVPixelBufferLockFlags::ReadOnly);
+                assert!((luma - want).abs() <= 1, "grey {v}: Y {luma}, not {want}");
+                assert!((chroma - 128).abs() <= 1, "grey {v}: chroma {chroma}");
+            }
+        }
+    }
+
+    /// The encoder takes the converted pictures and gives a keyframe.
+    #[test]
+    fn the_encoder_takes_converted_pictures() {
+        let (mut e, rx) = Encoder::new(640, 360, 30, 2000).unwrap();
+        e.yuv = Some(Yuv::new(640, 360).unwrap());
+        e.encode(&grey(640, 360, 200), 0, true).unwrap();
+        let out = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a frame");
+        assert!(out.key && out.data.len() > 20);
+    }
 }
