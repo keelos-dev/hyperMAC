@@ -816,11 +816,26 @@ define_class!(
             // dropped (after this call returns: the delegate is in there): the next console is a
             // new view, which sizes the display as the first one did.
             DispatchQueue::main().exec_async(|| {
-                let Some((_window, _delegate, vm, (w, h))) = CONSOLE.with(|c| c.borrow_mut().take()) else { return };
+                let Some((_window, _delegate, vm, (w, h), linux)) = CONSOLE.with(|c| c.borrow_mut().take()) else { return };
                 unsafe {
                     if let Some(d) = vm.graphicsDevices().firstObject().and_then(|g| g.displays().firstObject()) {
                         let was = d.sizeInPixels();
-                        match d.reconfigureWithSizeInPixels_error(NSSize::new(w, h)) {
+                        // A macOS guest's display is pixels and a density: on a Retina screen the
+                        // view made it a 2x one of the window's size, and the size alone would
+                        // leave it 2x (vm.json's pixels, half of them as points). The whole
+                        // configuration the machine started with goes back.
+                        let r = if linux {
+                            d.reconfigureWithSizeInPixels_error(NSSize::new(w, h))
+                        } else {
+                            let conf = VZMacGraphicsDisplayConfiguration::initWithWidthInPixels_heightInPixels_pixelsPerInch(
+                                VZMacGraphicsDisplayConfiguration::alloc(),
+                                w as isize,
+                                h as isize,
+                                80,
+                            );
+                            d.reconfigureWithConfiguration_error(&conf)
+                        };
+                        match r {
                             Ok(()) => eprintln!("console closed: display {}x{} -> {w}x{h}", was.width, was.height),
                             Err(e) => eprintln!("console closed: display stays {}x{}: {}", was.width, was.height, e.localizedDescription()),
                         }
@@ -832,7 +847,7 @@ define_class!(
 );
 
 thread_local! {
-    static CONSOLE: std::cell::RefCell<Option<(Retained<NSWindow>, Retained<ConsoleDelegate>, Retained<VZVirtualMachine>, (f64, f64))>> = const { std::cell::RefCell::new(None) };
+    static CONSOLE: std::cell::RefCell<Option<(Retained<NSWindow>, Retained<ConsoleDelegate>, Retained<VZVirtualMachine>, (f64, f64), bool)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The console: a window in the VM's own process with Virtualization.framework's view of the
@@ -883,7 +898,7 @@ fn open_console(vm: &VZVirtualMachine, title: &str, (w, h): (f64, f64), linux: b
             let delegate: Retained<ConsoleDelegate> = unsafe { msg_send![super(ConsoleDelegate::alloc(mtm).set_ivars(())), init] };
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             window.center();
-            CONSOLE.with(|c| *c.borrow_mut() = Some((window.clone(), delegate, objc2::Message::retain(vm), (w, h))));
+            CONSOLE.with(|c| *c.borrow_mut() = Some((window.clone(), delegate, objc2::Message::retain(vm), (w, h), linux)));
             window
         }
     };

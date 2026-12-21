@@ -46,6 +46,18 @@ const _: () = {
 struct Machines;
 
 impl Extension for Machines {
+    fn logs(&self) -> Vec<(String, std::path::PathBuf)> {
+        // each virtual machine's run.log (what its process said), not vm.json: that has tokens
+        let mut v: Vec<_> = std::fs::read_dir(vms::guests_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (format!("guests/{}/run.log", e.file_name().to_string_lossy()), e.path().join("run.log")))
+            .collect();
+        v.sort();
+        v
+    }
+
     fn command(&self, argv: &[String]) -> Option<anyhow::Result<()>> {
         match argv.first().map(String::as_str) {
             Some("vmwin") => Some(argv.get(1).context("hypermac vmwin NAME").and_then(|name| vmwin::run(name))),

@@ -341,6 +341,46 @@ pub fn ssh_dialog(mtm: MainThreadMarker, first: bool) {
     );
 }
 
+/// "Send Logs…": says what goes where, takes a line about what happened, sends (report.rs) and
+/// shows the upload's number, which the user passes on to whoever asked for the logs.
+pub fn send_logs(mtm: MainThreadMarker, state: &Path) {
+    let names: Vec<String> = crate::report::files(state).into_iter().map(|(n, _)| n).collect();
+    if names.is_empty() {
+        return error(mtm, t("没有日志", "There are no logs", "ログがありません"), "");
+    }
+    let list = names.join("\n");
+    let host = crate::report::HOST;
+    let text = pick(
+        format!("下面这些文件的末尾部分会压缩后发到 {host}，只有 hyperMAC 的维护者能看到，不会对外公开：\n\n{list}\n\n日志里有这台 Mac 的用户名、电脑名、局域网地址和连接记录；没有密码。\n\n出了什么问题（可以不填）："),
+        format!("The ends of these files are compressed and sent to {host}. Only hyperMAC's maintainers can read them; they are never published:\n\n{list}\n\nThe logs have this Mac's user name, computer name, local addresses and the record of connections in them; no passwords.\n\nWhat went wrong (may be left empty):"),
+        format!("次のファイルの末尾部分を圧縮して {host} に送信します。hyperMAC のメンテナだけが読むことができ、公開されることはありません：\n\n{list}\n\nログには、このMacのユーザ名、コンピュータ名、ローカルアドレス、接続の記録が含まれます。パスワードは含まれません。\n\n何が起きたか（空欄でもかまいません）："),
+    );
+    let field = NSTextField::new(mtm);
+    field.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 24.0)));
+    if alert(mtm, t("发送日志", "Send Logs", "ログを送信"), &text, &[t("发送", "Send", "送信"), t("取消", "Cancel", "キャンセル")], Some(&field), false) != 0 {
+        return;
+    }
+    let note = field.stringValue().to_string();
+    let state = state.to_path_buf();
+    std::thread::spawn(move || {
+        let result = crate::report::send(&state, &note).map_err(|e| format!("{e:#}"));
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            match result {
+                Ok(id) => {
+                    let text = pick(
+                        format!("编号：{id}\n\n把这个编号告诉向你要日志的人。"),
+                        format!("Number: {id}\n\nPass this number on to whoever asked for the logs."),
+                        format!("番号：{id}\n\nログを求めた人にこの番号を伝えてください。"),
+                    );
+                    alert(mtm, t("日志已发送", "The logs were sent", "ログを送信しました"), &text, &[t("好", "OK", "OK")], None, false);
+                }
+                Err(e) => error(mtm, t("日志没能发出去", "The logs could not be sent", "ログを送信できませんでした"), &e),
+            }
+        });
+    });
+}
+
 pub fn error(mtm: MainThreadMarker, title: &str, text: &str) {
     alert(mtm, title, text, &[t("好", "OK", "OK")], None, true);
 }

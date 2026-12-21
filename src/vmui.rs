@@ -507,6 +507,9 @@ fn vm_row(vm: &Vm) -> Retained<NSView> {
         }
         let n = name.clone();
         stop_a = act(move || stop(&n));
+        // the settings can be looked at while it runs (user 2026-12-21); changed only when stopped
+        let n = name.clone();
+        edit_a = act(move || edit_vm(&n));
         let running = if paused { t("已暂停", "Paused", "一時停止中") } else { t("运行中", "Running", "実行中") };
         tint = Some(if paused { NSColor::systemYellowColor() } else { NSColor::systemGreenColor() });
         match ip {
@@ -877,7 +880,8 @@ fn new_vm() {
     window.makeKeyAndOrderFront(None);
 }
 
-/// Edit…: a stopped VM's settings, in the wizard's window (one of the two at a time).
+/// Edit…: a VM's settings, in the wizard's window (one of the two at a time). To change while
+/// it is stopped, to look at while it runs (`step_edit`).
 fn edit_vm(name: &str) {
     if wiz(|_| ()).is_some() {
         close_wizard();
@@ -1152,11 +1156,37 @@ fn step_edit(root_stack: &NSStackView, width: f64) {
             Some(&acc),
         ));
     }
-    section(root_stack, t("设置", "SETTINGS", "設定"), &rows, Some(t("下次启动时生效。", "Takes effect at the next start.", "次回の起動時に反映されます。")));
+    // running: the same page to look at, nothing in it to change
+    let running = ctl_request(&name, "info").is_ok();
+    let foot = if running {
+        t("虚拟机正在运行，这里只能查看。要修改，先停止它。", "The VM is running: its settings are shown, not changed. Stop it to change them.", "仮想マシンが実行中のため、設定は表示のみです。変更するには先に停止してください。")
+    } else {
+        t("下次启动时生效。", "Takes effect at the next start.", "次回の起動時に反映されます。")
+    };
+    section(root_stack, t("设置", "SETTINGS", "設定"), &rows, Some(foot));
+    if running {
+        look_only(root_stack);
+        return ui::buttons_right(root_stack, None, &[ui::primary(t("完成", "Done", "完了"), close_wizard)]);
+    }
     if !note.is_empty() {
         root_stack.addArrangedSubview(&wrapping(&note, 13.0, &NSColor::systemRedColor(), width - 40.0));
     }
     ui::buttons_right(root_stack, None, &[button(t("取消", "Cancel", "キャンセル"), close_wizard), ui::primary(t("保存", "Save", "保存"), save_vm)]);
+}
+
+/// Every control under `v` that changes something is switched off: buttons, switches, and the
+/// text fields one types in (labels are text fields too, and stay as they are).
+fn look_only(v: &NSView) {
+    if let Some(f) = v.downcast_ref::<NSTextField>() {
+        if f.isEditable() {
+            f.setEnabled(false);
+        }
+    } else if let Some(c) = v.downcast_ref::<objc2_app_kit::NSControl>() {
+        c.setEnabled(false);
+    }
+    for sub in v.subviews().iter() {
+        look_only(&sub);
+    }
 }
 
 fn save_vm() {

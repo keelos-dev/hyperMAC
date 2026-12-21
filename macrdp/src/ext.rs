@@ -69,6 +69,11 @@ pub trait Extension: Send + Sync + 'static {
         None
     }
 
+    /// Its log files, for "Send Logs…" (report.rs): what each is called there, and its path.
+    fn logs(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
+    }
+
     // ---- the window (all on the main thread) ---------------------------------------------
 
     /// The title of its tab beside "Host" on the main page. None: no tabs at all.

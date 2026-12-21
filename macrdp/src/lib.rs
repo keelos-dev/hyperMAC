@@ -35,6 +35,7 @@ pub mod shutdown;
 pub mod l2;
 pub mod lid;
 pub mod menubar;
+pub mod report;
 pub mod settings;
 pub mod sound;
 pub mod tap;
@@ -724,6 +725,17 @@ async fn serve() -> anyhow::Result<()> {
     match argv.first().map(String::as_str) {
         Some("passwd") => return passwd(argv.get(1).context("hypermac passwd USER")?, &sub_state()),
         Some("token") => return web::make_token(&sub_state()),
+        Some("send-log") => {
+            // the logs go to the maintainers (report.rs); the words after it: what happened
+            let state = sub_state();
+            let note = argv[1..].iter().filter(|a| *a != "--state" && std::path::Path::new(a) != state).cloned().collect::<Vec<_>>().join(" ");
+            for (title, _) in report::files(&state) {
+                println!("{title}");
+            }
+            let id = report::send(&state, &note)?;
+            println!("sent to {}: {id}", report::HOST);
+            return Ok(());
+        }
         Some("check-password") => {
             // does the system take this password for the Mac account? (stdin; nothing stored)
             use std::io::BufRead;

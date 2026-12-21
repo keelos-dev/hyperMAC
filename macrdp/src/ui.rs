@@ -118,6 +118,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method(menuSendLogs:))]
+        fn menu_send_logs(&self, _sender: &AnyObject) {
+            gui::send_logs(mtm(), &state());
+        }
+
         #[unsafe(method(menuClient:))]
         fn menu_client(&self, _sender: &AnyObject) {
             gui::open(gui::KRDPCLIENT_URL);
@@ -364,6 +369,7 @@ fn main_menu(mtm: MainThreadMarker, target: &Target) -> Retained<NSMenu> {
     about.setEnabled(false);
     app_menu.addItem(&about);
     app_menu.addItem(&ours(t("检查更新…", "Check for Updates…", "アップデートを確認…"), sel!(menuUpdate:)));
+    app_menu.addItem(&ours(t("发送日志…", "Send Logs…", "ログを送信…"), sel!(menuSendLogs:)));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     app_menu.addItem(&ours(t("下载 kRDPclient", "Get kRDPclient", "kRDPclient を入手"), sel!(menuClient:)));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
