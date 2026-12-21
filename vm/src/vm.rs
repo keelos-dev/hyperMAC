@@ -810,12 +810,29 @@ define_class!(
         fn will_close(&self, _n: &NSNotification) {
             // the console is gone, the VM is not: back to no Dock icon
             NSApplication::sharedApplication(self.mtm()).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            // The console is the guest's monitor while it is open; closing it is that monitor
+            // unplugged (user 2026-12-21): the display goes back to vm.json's size, so a remote
+            // session into the guest does not inherit the window's. The window and its view are
+            // dropped (after this call returns: the delegate is in there): the next console is a
+            // new view, which sizes the display as the first one did.
+            DispatchQueue::main().exec_async(|| {
+                let Some((_window, _delegate, vm, (w, h))) = CONSOLE.with(|c| c.borrow_mut().take()) else { return };
+                unsafe {
+                    if let Some(d) = vm.graphicsDevices().firstObject().and_then(|g| g.displays().firstObject()) {
+                        let was = d.sizeInPixels();
+                        match d.reconfigureWithSizeInPixels_error(NSSize::new(w, h)) {
+                            Ok(()) => eprintln!("console closed: display {}x{} -> {w}x{h}", was.width, was.height),
+                            Err(e) => eprintln!("console closed: display stays {}x{}: {}", was.width, was.height, e.localizedDescription()),
+                        }
+                    }
+                }
+            });
         }
     }
 );
 
 thread_local! {
-    static CONSOLE: std::cell::RefCell<Option<(Retained<NSWindow>, Retained<ConsoleDelegate>)>> = const { std::cell::RefCell::new(None) };
+    static CONSOLE: std::cell::RefCell<Option<(Retained<NSWindow>, Retained<ConsoleDelegate>, Retained<VZVirtualMachine>, (f64, f64))>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The console: a window in the VM's own process with Virtualization.framework's view of the
@@ -823,12 +840,12 @@ thread_local! {
 /// Opened on request (ctl "console", `run --console`); closing it leaves the VM running.
 /// The guest's display follows the window's size (the framework tells the guest; macOS guests
 /// and Linux on VZ's virtio-gpu take it): drag the window larger and the guest has more room.
-/// vm.json keeps the size the machine starts with.
+/// vm.json keeps the size the machine starts with, and goes back to when the console is closed.
 fn open_console(vm: &VZVirtualMachine, title: &str, (w, h): (f64, f64), linux: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     crate::console::regular(mtm);
     let app = NSApplication::sharedApplication(mtm);
-    let window = CONSOLE.with(|c| c.borrow().as_ref().map(|(w, _)| w.clone()));
+    let window = CONSOLE.with(|c| c.borrow().as_ref().map(|(w, ..)| w.clone()));
     let window = match window {
         Some(w) => w,
         None => {
@@ -866,7 +883,7 @@ fn open_console(vm: &VZVirtualMachine, title: &str, (w, h): (f64, f64), linux: b
             let delegate: Retained<ConsoleDelegate> = unsafe { msg_send![super(ConsoleDelegate::alloc(mtm).set_ivars(())), init] };
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             window.center();
-            CONSOLE.with(|c| *c.borrow_mut() = Some((window.clone(), delegate)));
+            CONSOLE.with(|c| *c.borrow_mut() = Some((window.clone(), delegate, objc2::Message::retain(vm), (w, h))));
             window
         }
     };
