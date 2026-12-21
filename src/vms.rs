@@ -69,6 +69,32 @@ fn dir(name: &str) -> PathBuf {
     guests_dir().join(name)
 }
 
+/// Removes a VM's folder for good. A macOS guest leaves folders in `share/` (its mounted
+/// "My Shared Files") that their own owner may not list, `.Trashes` (mode 1333) for one: a plain
+/// remove_dir_all stops there with "Permission denied", after vm.json and the disk are already
+/// gone. So: every folder made listable first.
+pub fn remove_vm_dir(name: &str) -> std::io::Result<()> {
+    fn open_up(d: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            // (file_type does not follow symlinks)
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                open_up(&e.path());
+            }
+        }
+    }
+    let d = dir(name);
+    match std::fs::remove_dir_all(&d) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            open_up(&d);
+            std::fs::remove_dir_all(&d)
+        }
+        r => r,
+    }
+}
+
 pub struct Vm {
     pub name: String,
     /// "macos", "linux", "windows", "freebsd"

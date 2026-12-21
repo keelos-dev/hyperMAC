@@ -744,7 +744,7 @@ fn delete(name: &str) {
         if ctl_request(name, "kill").is_ok() {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        if let Err(e) = std::fs::remove_dir_all(vm_dir(name)) {
+        if let Err(e) = crate::vms::remove_vm_dir(name) {
             alert(t("删除失败", "Could not delete", "削除できませんでした"), &e.to_string(), &["OK"], None, true);
         }
     }
