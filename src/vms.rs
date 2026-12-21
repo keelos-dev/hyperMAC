@@ -698,7 +698,7 @@ impl RdpServerDisplay for VmDisplay {
                                 if enc.as_ref().map(|(_, s)| *s) != Some(stream) {
                                     enc = None; // the old stream's encoder, and its drain thread, go
                                     let (ow, oh) = v.stream_size();
-                                    match macrdp::encoder::Encoder::new(ow, oh, v.fps() as u32, v.kbps()) {
+                                    match macrdp::encoder::Encoder::new(ow, oh, v.fps() as u32, v.kbps(), v.range()) {
                                         Ok((e, rx)) => {
                                             let v = v.clone();
                                             std::thread::spawn(move || {

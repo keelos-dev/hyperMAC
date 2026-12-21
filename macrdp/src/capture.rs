@@ -906,7 +906,7 @@ impl Output {
                         // (the stream's size: the desktop's, or smaller after the client's SIZE;
                         // VideoToolbox scales the frames it is given to the session's size)
                         let (ow, oh) = v.stream_size();
-                        match crate::encoder::Encoder::new(ow, oh, v.fps() as u32, v.kbps()) {
+                        match crate::encoder::Encoder::new(ow, oh, v.fps() as u32, v.kbps(), v.range()) {
                             Ok((e, rx)) => {
                                 let v = v.clone();
                                 // encoded frames come out on VideoToolbox's thread into rx;
@@ -1081,7 +1081,7 @@ mod cg_tests {
     #[ignore]
     fn cg_frames_encode() {
         let screen = main_screen();
-        let (enc, out) = crate::encoder::Encoder::new(screen.width, screen.height, 30, 6000).unwrap();
+        let (enc, out) = crate::encoder::Encoder::new(screen.width, screen.height, 30, 6000, crate::encoder::Range::Limited).unwrap();
         let first = AtomicBool::new(true);
         let stream = cg_stream(screen, 30, move |pb| {
             if let Some(pb) = pb {

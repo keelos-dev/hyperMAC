@@ -17,7 +17,7 @@ use objc2_core_media::{
 use objc2_core_video::{
     CVImageBuffer, CVPixelBuffer, CVPixelBufferPool, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_sRGB,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
@@ -49,31 +49,46 @@ pub struct Encoder {
     yuv: Option<Yuv>,
 }
 
+/// The range of an H.264 stream's samples.
+///
+/// Limited: 16..235 is black to white (video's range; what every client reads when it knows no
+/// better, and what keel's own agents write). Full: 0..255, the range a screen's picture is in
+/// already, with 36 more levels and nothing squeezed and stretched back. A stream says which
+/// it is (the SPS's video_full_range_flag); a client that goes by that says so in CAPS
+/// (video.rs `H264_READS_RANGE`) and gets Full (user 2026-12-21: "两边一起改成全范围").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Range {
+    Limited,
+    Full,
+}
+
 /// Does this program turn the screen's BGRA into YUV itself, before the encoder?
 ///
-/// The client reads our H.264 as BT.709 with the limited range (16..235), which is what the
-/// encoder of a real Mac writes when it is given BGRA. In a macOS virtual machine the picture
-/// arrived as if its range had been stretched once more: a sidebar of 242 was 255, a blue of
-/// 246 was 255, light greys were gone (user 2026-12-21, measured in a screenshot; the same
-/// guest in the host's console looked right). So in a virtual machine the conversion is done
-/// here, to exactly what the client expects, and the encoder gets YUV it has nothing to decide
-/// about. MACRDP_VIDEO_YUV=1 / 0: on or off wherever this runs.
-fn own_yuv() -> bool {
+/// For the full range: always, the encoder writes the range of the pictures it is given.
+///
+/// For the limited range a real Mac's encoder does it right when it is given BGRA. In a macOS
+/// virtual machine the picture arrived as if its range had been stretched once more: a sidebar
+/// of 242 was 255, a blue of 246 was 255, light greys were gone (user 2026-12-21, measured in a
+/// screenshot; the same guest in the host's console looked right). So in a virtual machine the
+/// conversion is done here too, and the encoder gets YUV it has nothing to decide about.
+/// MACRDP_VIDEO_YUV=1 / 0: on or off wherever this runs (0 with the full range gives the
+/// limited one: the client goes by the stream).
+fn own_yuv(range: Range) -> bool {
     match std::env::var("MACRDP_VIDEO_YUV").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => crate::guest::is_guest(),
+        _ => range == Range::Full || crate::guest::is_guest(),
     }
 }
 
-/// BGRA to 4:2:0 YUV of the limited range, BT.709 (VideoToolbox's pixel transfer, on the GPU).
+/// BGRA to 4:2:0 YUV of one range, BT.709 (VideoToolbox's pixel transfer, on the GPU).
 struct Yuv {
     session: CFRetained<VTPixelTransferSession>,
     pool: CFRetained<CVPixelBufferPool>,
 }
 
 impl Yuv {
-    fn new(width: u32, height: u32) -> anyhow::Result<Yuv> {
+    fn new(width: u32, height: u32, range: Range) -> anyhow::Result<Yuv> {
         let mut raw: *mut VTPixelTransferSession = std::ptr::null_mut();
         let st = unsafe { VTPixelTransferSession::create(None, NonNull::from(&mut raw)) };
         if st != 0 || raw.is_null() {
@@ -95,7 +110,10 @@ impl Yuv {
                 bail!("VTPixelTransferSession property {key}: {st}");
             }
         }
-        let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
+        let format = CFNumber::new_i32(match range {
+            Range::Limited => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            Range::Full => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        } as i32);
         let (w, h) = (CFNumber::new_i32(width as i32), CFNumber::new_i32(height as i32));
         let surface = CFDictionary::<CFType, CFType>::from_slices(&[], &[]);
         let keys: [&CFType; 4] = unsafe { [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey] };
@@ -136,7 +154,7 @@ impl Drop for Yuv {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> anyhow::Result<(Encoder, std::sync::mpsc::Receiver<Encoded>)> {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, range: Range) -> anyhow::Result<(Encoder, std::sync::mpsc::Receiver<Encoded>)> {
         let (tx, rx) = std::sync::mpsc::channel::<Encoded>();
         let refcon = Box::into_raw(Box::new(tx));
         let mut raw: *mut VTCompressionSession = std::ptr::null_mut();
@@ -167,10 +185,10 @@ impl Encoder {
             bail!("VTCompressionSessionCreate: {st}");
         }
         let session = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
-        let yuv = if own_yuv() {
-            match Yuv::new(width, height) {
+        let yuv = if own_yuv(range) {
+            match Yuv::new(width, height, range) {
                 Ok(y) => {
-                    tracing::info!("VideoToolbox: pictures go to the encoder as BT.709 limited-range YUV made here");
+                    tracing::info!(?range, "VideoToolbox: pictures go to the encoder as BT.709 YUV made here");
                     Some(y)
                 }
                 Err(e) => {
@@ -426,11 +444,21 @@ mod yuv_tests {
         }
     }
 
-    /// The conversion gives what the client reads: 16..235 for 0..255, grey without colour.
+    /// The conversion gives what the client reads: 16..235 for 0..255 or the values themselves,
+    /// grey without colour.
     #[test]
-    fn greys_come_out_in_the_limited_range() {
-        let y = Yuv::new(640, 360).unwrap();
-        for (v, want) in [(0u8, 16i32), (128, 126), (242, 224), (255, 235)] {
+    fn greys_come_out_in_the_range_asked_for() {
+        for (range, v, want) in [
+            (Range::Limited, 0u8, 16i32),
+            (Range::Limited, 128, 126),
+            (Range::Limited, 242, 224),
+            (Range::Limited, 255, 235),
+            (Range::Full, 0, 0),
+            (Range::Full, 128, 128),
+            (Range::Full, 242, 242),
+            (Range::Full, 255, 255),
+        ] {
+            let y = Yuv::new(640, 360, range).unwrap();
             let out = y.convert(&grey(640, 360, v)).unwrap();
             unsafe {
                 CVPixelBufferLockBaseAddress(&out, CVPixelBufferLockFlags::ReadOnly);
@@ -446,10 +474,101 @@ mod yuv_tests {
     /// The encoder takes the converted pictures and gives a keyframe.
     #[test]
     fn the_encoder_takes_converted_pictures() {
-        let (mut e, rx) = Encoder::new(640, 360, 30, 2000).unwrap();
-        e.yuv = Some(Yuv::new(640, 360).unwrap());
+        let (mut e, rx) = Encoder::new(640, 360, 30, 2000, Range::Limited).unwrap();
+        e.yuv = Some(Yuv::new(640, 360, Range::Limited).unwrap());
         e.encode(&grey(640, 360, 200), 0, true).unwrap();
         let out = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a frame");
         assert!(out.key && out.data.len() > 20);
+        assert_eq!(sps_full_range(&out.data), Some(false));
+    }
+
+    /// Asked for the full range, the stream says so: the client goes by this flag.
+    #[test]
+    fn a_full_range_stream_says_so() {
+        let (e, rx) = Encoder::new(640, 360, 30, 2000, Range::Full).unwrap();
+        assert!(e.yuv.is_some());
+        e.encode(&grey(640, 360, 200), 0, true).unwrap();
+        let out = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a frame");
+        assert_eq!(sps_full_range(&out.data), Some(true));
+    }
+
+    /// video_full_range_flag of the first SPS in an Annex B stream (None: it does not say).
+    /// Reads only what Apple's encoders write: Main or High, no scaling lists.
+    fn sps_full_range(annex_b: &[u8]) -> Option<bool> {
+        let start = annex_b.windows(5).position(|w| w[..4] == [0, 0, 0, 1] && w[4] & 0x1f == 7)? + 5;
+        let end = annex_b[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(annex_b.len(), |n| start + n);
+        // (emulation prevention bytes out)
+        let mut rbsp = Vec::new();
+        for (i, b) in annex_b[start..end].iter().enumerate() {
+            if !(*b == 3 && i >= 2 && annex_b[start + i - 1] == 0 && annex_b[start + i - 2] == 0) {
+                rbsp.push(*b);
+            }
+        }
+        let mut at = 0usize;
+        let mut bit = |n: u32| -> Option<u32> {
+            let mut v = 0;
+            for _ in 0..n {
+                v = v << 1 | (*rbsp.get(at / 8)? >> (7 - at % 8) & 1) as u32;
+                at += 1;
+            }
+            Some(v)
+        };
+        let profile = bit(8)?;
+        bit(16)?;
+        let mut ue = |bit: &mut dyn FnMut(u32) -> Option<u32>| -> Option<u32> {
+            let mut zeros = 0;
+            while bit(1)? == 0 {
+                zeros += 1;
+            }
+            Some((1 << zeros) - 1 + bit(zeros)?)
+        };
+        ue(&mut bit)?; // seq_parameter_set_id
+        if [100, 110, 122, 244, 44, 83, 86, 118, 128].contains(&profile) {
+            let chroma = ue(&mut bit)?;
+            if chroma == 3 {
+                bit(1)?;
+            }
+            ue(&mut bit)?;
+            ue(&mut bit)?;
+            bit(1)?;
+            if bit(1)? == 1 {
+                return None; // scaling lists
+            }
+        }
+        ue(&mut bit)?; // log2_max_frame_num
+        match ue(&mut bit)? {
+            0 => {
+                ue(&mut bit)?;
+            }
+            1 => return None,
+            _ => {}
+        }
+        ue(&mut bit)?; // max_num_ref_frames
+        bit(1)?;
+        ue(&mut bit)?;
+        ue(&mut bit)?;
+        if bit(1)? == 0 {
+            bit(1)?;
+        }
+        bit(1)?;
+        if bit(1)? == 1 {
+            for _ in 0..4 {
+                ue(&mut bit)?;
+            }
+        }
+        if bit(1)? == 0 {
+            return None; // no VUI
+        }
+        if bit(1)? == 1 && bit(8)? == 255 {
+            bit(32)?;
+        }
+        if bit(1)? == 1 {
+            bit(1)?;
+        }
+        if bit(1)? == 0 {
+            return None; // no video_signal_type
+        }
+        bit(3)?;
+        Some(bit(1)? == 1)
     }
 }

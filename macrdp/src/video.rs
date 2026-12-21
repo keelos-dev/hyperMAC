@@ -87,6 +87,8 @@ const STALL: std::time::Duration = std::time::Duration::from_secs(2);
 pub const VERSION: u32 = 1;
 pub const CODEC_VP9: u8 = 1;
 pub const CODEC_H264: u8 = 3;
+/// CAPS, H.264's codec_flags bit2: the client goes by the stream's video_full_range_flag.
+pub const H264_READS_RANGE: u8 = 4;
 /// The lossless picture of a screen of few colours (indexed.rs; keelOS docs/71 §4.4).
 pub const CODEC_INDEXED: u8 = 4;
 
@@ -150,6 +152,14 @@ impl Caps {
     /// Does the client offer H.264 (we only encode that, stage 2)? Returns its codec_flags.
     pub fn h264(&self) -> Option<u8> {
         self.codecs.iter().find(|(id, _)| *id == CODEC_H264).map(|&(_, f)| f)
+    }
+
+    /// Does the client read an H.264 stream's range from the stream (codec_flags bit2,
+    /// 2026-12-21)? Then it gets the full range, 0..255, which a screen's picture is in: no
+    /// squeeze into 16..235 and back. One that does not say so reads every stream as the
+    /// limited range and gets that.
+    pub fn h264_full_range(&self) -> bool {
+        self.h264().is_some_and(|f| f & H264_READS_RANGE != 0)
     }
 
     /// Does the client take the lossless picture (indexed.rs)?
@@ -325,6 +335,13 @@ impl Video {
         }
         let even = |n: f64| (((n / 2.0).round() as u32) * 2).max(64);
         (even(w as f64 * scale).min(w), even(h as f64 * scale).min(h))
+    }
+
+    /// The range an H.264 stream for this client is written in (encoder.rs `Range`).
+    /// MACRDP_VIDEO_RANGE=limited keeps every client on the limited range.
+    pub fn range(&self) -> crate::encoder::Range {
+        let full = self.state.lock().unwrap().caps.as_ref().is_some_and(|c| c.h264_full_range());
+        if full && std::env::var("MACRDP_VIDEO_RANGE").as_deref() != Ok("limited") { crate::encoder::Range::Full } else { crate::encoder::Range::Limited }
     }
 
     /// The running stream's encoded size (begin() made it): what the encoder is made for.
