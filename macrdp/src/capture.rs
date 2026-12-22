@@ -97,6 +97,24 @@ pub fn primary() -> anyhow::Result<Screen> {
     })
 }
 
+/// settings.json: a ScreenCaptureKit stream has started here, so macOS' own question ("allow
+/// hyperMAC to capture the screen and audio directly", asked at the first stream) is answered.
+pub const ALLOWED: &str = "capture_allowed";
+
+/// Start a stream of the primary display and stop it again, for that question: asked from the
+/// window during setup, not in front of the first client (user 2026-12-22). Ok: it started.
+pub fn ask(state: &std::path::Path) -> anyhow::Result<()> {
+    let screen = primary()?;
+    // (no receiver: the pictures of this stream go nowhere)
+    let (tx, _) = tokio::sync::mpsc::channel(1);
+    let (sound, _factory) = crate::sound::Sound::new();
+    let (stream, _output) = sck_start(screen, tx, None, Some(sound), Arc::new(AtomicBool::new(false)))?;
+    std::thread::sleep(Duration::from_millis(300));
+    unsafe { stream.stopCaptureWithCompletionHandler(None) };
+    let _ = crate::settings::set(state, ALLOWED, true);
+    Ok(())
+}
+
 /// Where a capture's thread is while it calls into the system, for the log: on 2026-11-11 the
 /// Mac's desktop stayed without a picture after a restart of the service (three logins, no
 /// "capturing", no error, no timeout) and nothing said which call never came back. Each call
@@ -586,6 +604,10 @@ fn run(
     let (source, output) = open(screen, &tx, &video, &sound, &steps)?;
     // (no CoreAudio in a session on the other way in: the tap's calls go to the same coreaudiod)
     let other_way = matches!(source, Source::Cg(_));
+    // (for the window's list of permissions: this one has no other way to be read)
+    if !other_way && !crate::settings::get(&mute.0, ALLOWED, false) {
+        let _ = crate::settings::set(&mute.0, ALLOWED, true);
+    }
 
     // Hold the stream until the connection is done with it: the frame callback notices
     // the receiver is gone (send fails) and flips `dead`.

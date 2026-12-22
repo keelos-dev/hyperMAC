@@ -246,10 +246,13 @@ fn snapshot() -> String {
     let st = state();
     let creds = crate::account::read(&st).unwrap_or_default();
     format!(
-        "{:?}{}{}{:?}{}{}{}{:?}",
+        "{:?}{}{}{}{:?}{}{:?}{}{}{}{:?}",
         crate::menubar::status(&st),
         gui::screen_ok(),
         gui::ax_ok(),
+        gui::extra_grants() && gui::lan_ok(),
+        gui::audio_ok(),
+        gui::capture_ok(&st),
         gui::service_pid(),
         gui::ssh_on(),
         crate::agent_plist().map(|p| p.exists()).unwrap_or(false),
@@ -720,6 +723,19 @@ fn check(ok: bool, fix: impl Fn() + 'static) -> Retained<NSView> {
     }
 }
 
+/// The same for a permission macOS asks about itself: the button has it ask (`ask`: true =
+/// asked now), and opens System Settings at `settings` when that no longer brings a question.
+fn check_ask(ok: bool, ask: impl Fn() -> bool + 'static, settings: &'static str) -> Retained<NSView> {
+    if ok {
+        return check(true, || {});
+    }
+    as_view(&button(t("允许…", "Allow…", "許可…"), move || {
+        if !ask() {
+            gui::open(settings);
+        }
+    }))
+}
+
 pub fn copy(text: String) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
@@ -977,7 +993,7 @@ fn welcome_continue() {
         t("请输入密码（Mac 没设登录密码的话，先在「用户与群组」里设一个）", "Type the password (no login password on this Mac? set one in Users & Groups first)", "パスワードを入力してください（Macにログインパスワードがない場合は、先に「ユーザとグループ」で設定してください）")
     } else if crate::account::set_system(&state(), &user, &pw).is_ok() {
         with(|u| u.note.clear());
-        gui::request_permissions();
+        gui::request_permissions(&state());
         return go(Page::Permissions);
     } else {
         t("密码不对，请再试一次", "That is not the password, try again", "パスワードが違います。もう一度お試しください")
@@ -987,7 +1003,7 @@ fn welcome_continue() {
 }
 
 fn permission_rows() -> Vec<Retained<NSView>> {
-    vec![
+    let mut rows = vec![
         row(
             Some(("record.circle", NSColor::systemRedColor())),
             t("屏幕录制", "Screen Recording", "画面収録"),
@@ -1000,17 +1016,48 @@ fn permission_rows() -> Vec<Retained<NSView>> {
             Some(t("键盘鼠标要用；需自己在列表里打开开关", "For keyboard and mouse; switch it on in the list yourself", "キーボードとマウス用。一覧で自分でオンにします")),
             Some(&check(gui::ax_ok(), || gui::open(gui::SETTINGS_AX))),
         ),
-    ]
+    ];
+    // the three macOS asks about itself at the first use: asked here, ahead of it (gui.rs)
+    if gui::extra_grants() {
+        // (the first press tries, which is what makes macOS ask; a later one: it was refused)
+        thread_local!(static LAN_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        rows.push(row(
+            Some(("network", NSColor::systemGreenColor())),
+            t("本地网络", "Local Network", "ローカルネットワーク"),
+            Some(t("kRDPclient「查找 keelOS」找到这台 Mac、融合模式要用", "For kRDPclient's Discover keelOS and for coherence mode", "kRDPclient の「keelOS を検索」とコヒーレンスモード用")),
+            Some(&check_ask(gui::lan_ok(), || !LAN_ASKED.replace(true), gui::SETTINGS_LAN)),
+        ));
+        if let Some(ok) = gui::audio_ok() {
+            rows.push(row(
+                Some(("speaker.wave.2.fill", NSColor::systemOrangeColor())),
+                t("系统录音", "System Audio Recording", "システムオーディオ録音"),
+                Some(t("声音送到客户端，这台 Mac 同时静音", "The sound plays on the client, the Mac stays silent", "音をクライアントで再生し、このMacは消音します")),
+                Some(&check_ask(ok, gui::request_audio, gui::SETTINGS_AUDIO)),
+            ));
+        }
+        let screen = gui::screen_ok();
+        rows.push(row(
+            Some(("display", NSColor::systemPurpleColor())),
+            t("直接采集屏幕和音频", "Direct Screen and Audio Capture", "画面とオーディオの直接収録"),
+            Some(if screen {
+                t("macOS 会再确认一次，点「允许」", "macOS asks once more: choose Allow", "macOS がもう一度確認します。「許可」を選びます")
+            } else {
+                t("先允许「屏幕录制」，再点这里", "Allow Screen Recording first, then this", "先に「画面収録」を許可してから")
+            }),
+            Some(&check_ask(gui::capture_ok(&state()), || gui::request_capture(&state()), gui::SETTINGS_SCREEN)),
+        ));
+    }
+    rows
 }
 
 fn page_permissions(root: &NSStackView) {
-    header(root, t("两项授权", "Two permissions", "2つのアクセス許可"), None);
+    header(root, t("授权", "Permissions", "アクセス許可"), None);
     paragraph(
         root,
         t(
-            "在「系统设置 → 隐私与安全性」里允许下面两项。允许后这里会自动变成绿色（「屏幕录制」有时要重开 hyperMAC 才显示）。",
-            "Allow these two in System Settings → Privacy & Security. They turn green here once allowed (Screen Recording sometimes only after hyperMAC is reopened).",
-            "「システム設定 → プライバシーとセキュリティ」で次の2つを許可してください。許可するとここが自動的に緑になります（「画面収録」は hyperMAC を開き直さないと反映されないことがあります）。",
+            "前两项在「系统设置 → 隐私与安全性」里允许；其余的 macOS 会各弹一次窗，点「允许」。允许后这里会自动变成绿色（「屏幕录制」有时要重开 hyperMAC 才显示）。",
+            "Allow the first two in System Settings → Privacy & Security; for the others macOS asks once each: choose Allow. They turn green here once allowed (Screen Recording sometimes only after hyperMAC is reopened).",
+            "最初の2つは「システム設定 → プライバシーとセキュリティ」で許可します。残りは macOS が1回ずつ確認するので「許可」を選びます。許可するとここが自動的に緑になります（「画面収録」は hyperMAC を開き直さないと反映されないことがあります）。",
         ),
     );
     section(
@@ -1018,9 +1065,9 @@ fn page_permissions(root: &NSStackView) {
         t("权限", "PERMISSIONS", "アクセス許可"),
         &permission_rows(),
         Some(t(
-            "macOS 26 在第一次有人连上时，还会再问一次「要采集屏幕和音频」，选允许。",
-            "On macOS 26 the first connection also asks once whether hyperMAC may capture the screen and audio: allow it.",
-            "macOS 26 では、最初に誰かが接続したときにも「画面とオーディオの収録」をもう一度確認されるので、許可してください。",
+            "现在没点的，macOS 会在第一次用到时再问：有人查找这台 Mac、第一次连上时。",
+            "What is left open here macOS asks about at the first use: when this Mac is looked for, at the first connection.",
+            "ここで許可しなかったものは、最初に使うとき（このMacが検索されたとき、最初の接続時）に macOS が確認します。",
         )),
     );
     let go_on = || {
@@ -1456,7 +1503,7 @@ fn page_main(root: &NSStackView) {
         &left,
         t("权限", "PERMISSIONS", "アクセス許可"),
         &permission_rows(),
-        (!host).then_some(t("只连虚拟机时这两项都不需要。", "Neither is needed while only the virtual machines are served.", "仮想マシンだけに接続する場合、どちらも不要です。")),
+        (!host).then_some(t("只连虚拟机时只用得到「本地网络」。", "While only the virtual machines are served, Local Network is the only one in use.", "仮想マシンだけに接続する場合、使うのは「ローカルネットワーク」だけです。")),
     );
 
     // account

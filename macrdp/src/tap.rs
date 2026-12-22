@@ -75,6 +75,11 @@ fn tap_fns() -> Option<(CreateTap, DestroyTap)> {
     }
 }
 
+/// Can this macOS tap the system's sound at all (14.2+)?
+pub fn available() -> bool {
+    tap_fns().is_some()
+}
+
 fn check(st: i32, what: &str) -> anyhow::Result<()> {
     if st != 0 {
         let b = st.to_be_bytes();

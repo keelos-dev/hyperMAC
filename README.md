@@ -168,8 +168,9 @@ or kRDPclient for hardware H.264), with no cloud account in between.
    open it. It is signed and notarized.
 2. Drag **hyperMAC** into **Applications** and open it.
 3. First run: type your Mac's login password once (that is what remote clients log in with) and
-   allow **Screen Recording** and **Accessibility**. Only want virtual machines? Click
-   **Virtual Machines Only** on that page and skip both.
+   allow **Screen Recording** and **Accessibility**. macOS then asks three more times, once each
+   (Local Network, System Audio Recording, capturing the screen directly): choose **Allow**.
+   Only want virtual machines? Click **Virtual Machines Only** on that page and skip them.
 
 Requirements: a Mac with Apple Silicon. Tested on macOS 26 and 27. Intel Macs are not supported.
 

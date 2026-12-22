@@ -108,6 +108,22 @@ fn interfaces() -> Vec<Iface> {
     found
 }
 
+/// Does macOS let this program talk to the local network ("Local Network" in Privacy &
+/// Security)? Found out by doing it: one byte to the discard port of the first interface's
+/// broadcast address. Refused (and while the system's question is still open) the send ends
+/// with EHOSTUNREACH and nothing leaves the Mac; the first such send is also what makes macOS
+/// ask. None: no interface to try on.
+pub fn lan_probe() -> Option<bool> {
+    let (addr, prefix) = interfaces().into_iter().find_map(|i| i.ipv4.first().copied())?;
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+    let to = Ipv4Addr::from(u32::from(addr) | !mask);
+    let sent = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| {
+        s.set_broadcast(true)?;
+        s.send_to(&[0], (to, 9))
+    });
+    Some(!matches!(sent, Err(e) if e.raw_os_error() == Some(libc::EHOSTUNREACH)))
+}
+
 fn same_net(a: Ipv4Addr, prefix: u8, b: Ipv4Addr) -> bool {
     let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
     u32::from(a) & mask == u32::from(b) & mask

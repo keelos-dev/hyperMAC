@@ -7,12 +7,14 @@
 //! The service itself (launchd, with --state) never comes here and shows nothing.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Bool};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSPasteboard, NSPasteboardTypeString,
     NSSecureTextField, NSTextField, NSView,
@@ -25,6 +27,8 @@ pub const KRDPCLIENT_URL: &str = "https://github.com/keelos-dev/kRDPclient-relea
 
 pub const SETTINGS_SCREEN: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 pub const SETTINGS_AX: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+pub const SETTINGS_LAN: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+pub const SETTINGS_AUDIO: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
 pub const SETTINGS_SHARING: &str = "x-apple.systempreferences:com.apple.Sharing-Settings.extension";
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -255,12 +259,129 @@ pub fn ax_ok() -> bool {
     service_grants().map_or_else(|| unsafe { AXIsProcessTrusted() != 0 }, |g| g.1)
 }
 
+/// The three permissions macOS asks about by itself, at the first use: Local Network (the answer
+/// to kRDPclient's Discover), System Audio Recording (the tap, tap.rs) and the direct capture
+/// of the screen (the first stream, capture.rs), the last two in front of the first client.
+/// The window lists them and has the system ask during setup (user 2026-12-22: "都是等添加的
+/// 时候才弹出来。最好提前让用户设置"). Not in the menu bar's copy of a development install:
+/// the answers would be about that copy, and a service outside an app is not asked at all.
+pub fn extra_grants() -> bool {
+    !crate::is_menu_copy()
+}
+
+/// Looking at the window (MACRDP_UI_PREVIEW): nothing is asked of the system.
+fn preview() -> bool {
+    std::env::var_os("MACRDP_UI_PREVIEW").is_some()
+}
+
+/// Local Network, by trying (l2 `lan_probe`): every few seconds while it is refused (nothing
+/// leaves the Mac then), twice a minute once it is allowed.
+pub fn lan_ok() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if preview() {
+        return false;
+    }
+    let mut last = LAST.lock().unwrap();
+    match *last {
+        Some((at, ok)) if at.elapsed() < Duration::from_secs(if ok { 30 } else { 3 }) => ok,
+        _ => {
+            let ok = crate::l2::lan_probe().unwrap_or(true);
+            *last = Some((Instant::now(), ok));
+            ok
+        }
+    }
+}
+
+type TccPreflight = unsafe extern "C" fn(*const AnyObject, *const AnyObject) -> i32;
+type TccRequest = unsafe extern "C" fn(*const AnyObject, *const AnyObject, &block2::DynBlock<dyn Fn(Bool)>);
+
+/// TCC's own two calls (as Apple's sample for audio taps and AudioCap use them): the public
+/// API has no way to read or ask for System Audio Recording. None: not in this macOS.
+fn tcc() -> Option<(TccPreflight, TccRequest)> {
+    static FNS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let (p, r) = (*FNS.get_or_init(|| unsafe {
+        let lib = libc::dlopen(c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC".as_ptr(), libc::RTLD_NOW);
+        if lib.is_null() {
+            return None;
+        }
+        let p = libc::dlsym(lib, c"TCCAccessPreflight".as_ptr());
+        let r = libc::dlsym(lib, c"TCCAccessRequest".as_ptr());
+        (!p.is_null() && !r.is_null()).then_some((p as usize, r as usize))
+    }))?;
+    Some(unsafe { (std::mem::transmute::<usize, TccPreflight>(p), std::mem::transmute::<usize, TccRequest>(r)) })
+}
+
+const TCC_AUDIO: &str = "kTCCServiceAudioCapture";
+
+/// System Audio Recording: Some(allowed), or None where it cannot be told or does not apply
+/// (no taps before macOS 14.2: the sound is ScreenCaptureKit's then, under Screen Recording).
+pub fn audio_ok() -> Option<bool> {
+    if !crate::tap::available() {
+        return None;
+    }
+    if preview() {
+        return Some(false);
+    }
+    let (preflight, _) = tcc()?;
+    // 0 allowed, 1 refused, 2 not asked yet
+    Some(unsafe { preflight(Retained::as_ptr(&ns(TCC_AUDIO)).cast(), std::ptr::null()) } == 0)
+}
+
+/// Have macOS ask about System Audio Recording (it does once; refused, only System Settings
+/// changes it: false then).
+pub fn request_audio() -> bool {
+    let Some((preflight, request)) = tcc() else { return false };
+    let service = ns(TCC_AUDIO);
+    if unsafe { preflight(Retained::as_ptr(&service).cast(), std::ptr::null()) } == 1 {
+        return false;
+    }
+    let done = block2::RcBlock::new(|_allowed: Bool| {});
+    unsafe { request(Retained::as_ptr(&service).cast(), std::ptr::null(), &done) };
+    true
+}
+
+/// The direct capture of the screen: a stream has started here before (capture.rs `ALLOWED`).
+pub fn capture_ok(state: &Path) -> bool {
+    !preview() && crate::settings::get(state, crate::capture::ALLOWED, false)
+}
+
+/// Have macOS ask about it, by starting a stream for a moment (off the main thread: the call
+/// waits for the answer). Nothing without Screen Recording, which comes first. false: one
+/// asked before in this process ended without a stream (refused: System Settings then).
+pub fn request_capture(state: &Path) -> bool {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if preview() || !screen_ok() || BUSY.swap(true, Ordering::Relaxed) {
+        return true;
+    }
+    let again = !FAILED.load(Ordering::Relaxed);
+    let state = state.to_path_buf();
+    std::thread::spawn(move || {
+        let r = crate::capture::ask(&state);
+        if let Err(e) = &r {
+            tracing::warn!("the screen capture asked from the window: {e:#}");
+        }
+        FAILED.store(r.is_err(), Ordering::Relaxed);
+        BUSY.store(false, Ordering::Relaxed);
+    });
+    again
+}
+
 /// Ask the system for both grants once (first run): Screen Recording shows its own prompt;
 /// Accessibility adds hyperMAC to its list (switched off) with the system's hint. Not from the
 /// menu bar's copy: that would ask for the copy, not the service.
-pub fn request_permissions() {
-    if crate::is_menu_copy() {
+pub fn request_permissions(state: &Path) {
+    if crate::is_menu_copy() || preview() {
         return;
+    }
+    // the three the system asks about by itself, now and not in front of the first client
+    // (each is one "Allow"; the capture's only once Screen Recording is there)
+    lan_ok();
+    if audio_ok() == Some(false) {
+        request_audio();
+    }
+    if screen_ok() && !capture_ok(state) {
+        request_capture(state);
     }
     if !screen_ok() {
         unsafe { CGRequestScreenCaptureAccess() };
